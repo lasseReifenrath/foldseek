@@ -235,6 +235,10 @@ public:
     PARAMETER(PARAM_STRUCTTY_SS)
     PARAMETER(PARAM_CANDIDATE_SEEDS)
     PARAMETER(PARAM_REFINE_SEEDS)
+    PARAMETER(PARAM_DUAL_CANDIDATE_SEEDS)
+    PARAMETER(PARAM_DUAL_REFINE_SEEDS)
+    PARAMETER(PARAM_DUAL_SEED_GAP_OPEN)
+    PARAMETER(PARAM_DUAL_SEED_GAP_EXTEND)
     PARAMETER(PARAM_SUBMAT_12ST_SCALE)
     PARAMETER(PARAM_SS_12ST)
     PARAMETER(PARAM_USE_REVERSE_SCORE)
@@ -297,6 +301,10 @@ public:
     bool structtyShowStructure;
     int candidateSeeds;
     int refineSeeds;
+    int dualCandidateSeeds;
+    int dualRefineSeeds;
+    float dualSeedGapOpen;
+    float dualSeedGapExtend;
     float submat12stScale;
     int useReverseScore;
     int evalueNNMode;

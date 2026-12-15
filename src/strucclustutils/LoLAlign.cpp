@@ -63,13 +63,24 @@ static int lastColOf(const float *row, int begin, int end, float value) {
     return j;
 }
 
-LoLAlign::LoLAlign(unsigned int maxSeqLen, bool computeExactScore, int candidateSeeds, int refineSeeds)
+LoLAlign::LoLAlign(unsigned int maxSeqLen, bool computeExactScore, int candidateSeeds, int refineSeeds,
+                   int dualCandidateSeeds, int dualRefineSeeds, float dualSeedGapOpen, float dualSeedGapExtend)
         : xtm(maxSeqLen), ytm(maxSeqLen), xt(maxSeqLen),
           r1(maxSeqLen), r2(maxSeqLen), computeExactScore(computeExactScore)
 {
     seedNumber = refineSeeds;
     this->candidateSeeds = candidateSeeds;
-    numStartAnchors = std::max(candidateSeeds, 2 * seedNumber);
+    if (dualCandidateSeeds > 0) {
+        dualSeed = true;
+        dualCand = dualCandidateSeeds;
+        dualGo = -dualSeedGapOpen;
+        dualGe = -dualSeedGapExtend;
+        dualRefine = std::min(dualRefineSeeds, dualCand);
+        if (dualRefine > 0) {
+            seedNumber = std::min(refineSeeds, candidateSeeds) + dualRefine;
+        }
+    }
+    numStartAnchors = std::max(candidateSeeds + (dualSeed ? dualCand : 0), 2 * seedNumber);
     StartAnchorNum = candidateSeeds;
     queryX = (float*)mem_align(ALIGN_FLOAT, maxSeqLen * sizeof(float));
     queryY = (float*)mem_align(ALIGN_FLOAT, maxSeqLen * sizeof(float));
@@ -257,7 +268,18 @@ Matcher::result_t LoLAlign::align(unsigned int dbKey, float* targetX, float* tar
     gaps[2] = 0;
     gaps[3] = targetLen;
 
-    fwbwaln->resetParams(startAnchorGo, startAnchorGe, startAnchorT);
+    // Dual seeding (--dual-candidate-seeds > 0): pass 1 is a second start-anchor FwBw with a much higher gap open,
+    // on freshly computed forward scores. Its seeds go to the slots [candidateSeeds, candidateSeeds + dualCand).
+    for (int seedPass = 0; seedPass < (dualSeed ? 2 : 1); seedPass++) {
+    const float seedGo = (seedPass == 0) ? startAnchorGo : dualGo;
+    const float seedGe = (seedPass == 0) ? startAnchorGe : dualGe;
+    const int slotBase = (seedPass == 0) ? 0 : candidateSeeds;
+    const int slotCount = (seedPass == 0) ? candidateSeeds : dualCand;
+    if (seedPass == 1) {
+        // alignStartAnchors zeroed the first pass's anchor cells in lolScoreMatrix
+        computeForwardScoreMatrix(targetNumAA, targetNum3Di, queryLen, targetLen, subMatAA, lolScoreMatrix);
+    }
+    fwbwaln->resetParams(seedGo, seedGe, startAnchorT);
     fwbwaln->initScoreMatrix(lolScoreMatrix, gaps, probabilityMatrix, rowMaxP.data());
     fwbwaln->runFwBw<false, 0>();
 
@@ -268,7 +290,7 @@ Matcher::result_t LoLAlign::align(unsigned int dbKey, float* targetX, float* tar
     // initScoreMatrix must be re-called because it divides the score matrix by the temperature;
     // resetParams recomputes the gap terms exp(go/T), exp(ge/T) for the new temperature.
     while (fwbwaln->getMaxP() == 0 && fwbwaln->getTemperature() <= 30) {
-        fwbwaln->resetParams(startAnchorGo, startAnchorGe, fwbwaln->getTemperature() + 2);
+        fwbwaln->resetParams(seedGo, seedGe, fwbwaln->getTemperature() + 2);
         fwbwaln->initScoreMatrix(lolScoreMatrix, gaps, probabilityMatrix, rowMaxP.data());
         fwbwaln->runFwBw<false, 0>();
     }
@@ -293,7 +315,8 @@ Matcher::result_t LoLAlign::align(unsigned int dbKey, float* targetX, float* tar
             }
         }
     }
-    for (int startAnchor = 0; startAnchor < candidateSeeds; startAnchor++) {
+    for (int startAnchor = slotBase; startAnchor < slotBase + slotCount; startAnchor++) {
+        const int seedK = startAnchor - slotBase;
 
         // If the temperature retry above could not recover a non-zero posterior, there is no
         // probability signal to seed an anchor from. Scanning the dead posterior would leave
@@ -311,7 +334,7 @@ Matcher::result_t LoLAlign::align(unsigned int dbKey, float* targetX, float* tar
 
         float maxScore = 0;
 
-        if (startAnchor % 2 == 0) {
+        if (seedK % 2 == 0) {
 
             for (int i = startAnchorLength; i < queryLen - startAnchorLength; ++i) {
                 // ties go to the last column, as with a scalar >= scan
@@ -397,12 +420,56 @@ Matcher::result_t LoLAlign::align(unsigned int dbKey, float* targetX, float* tar
         }
         anchorLength[startAnchor] = newAnchorLength[startAnchor];
     }
-    
+    } // seedPass
+
     for (int i = 0; i < queryLen; ++i) {
         std::memset(lolScoreMatrix[i], 0, targetLen * sizeof(lolScoreMatrix[0][0]));
     }
-    
-    indexSort(startAnchorScores, startAnchorIndex, candidateSeeds);
+
+    // the refined seeds are startAnchorIndex[refineTop - 1 - k], k < refineIter
+    int refineTop = candidateSeeds;
+    int refineIter = std::min(seedNumber, candidateSeeds);
+    if (!dualSeed && numStartAnchors == candidateSeeds) {
+        indexSort(startAnchorScores, startAnchorIndex, candidateSeeds);
+    } else if (!dualSeed) {
+        // candidateSeeds < 2 * refineSeeds: the refinement below reads startAnchorIndex from numStartAnchors down,
+        // so rank all slots and put the unused ones last, otherwise it refines empty slots
+        for (int k = candidateSeeds; k < numStartAnchors; k++) {
+            startAnchorScores[k] = -std::numeric_limits<float>::infinity();
+        }
+        indexSort(startAnchorScores, startAnchorIndex, numStartAnchors);
+        refineTop = numStartAnchors;
+    } else {
+        // each pool best first; refined are the best of the first pool plus the best dualRefine of the second, or
+        // with dualRefine <= 0 the best seedNumber of both pools together. The rest follow (multidomain copies).
+        auto byScore = [this](int a, int b) { return startAnchorScores[a] > startAnchorScores[b]; };
+        std::vector<int> pool1(candidateSeeds), pool2(dualCand), refine, rest;
+        for (int k = 0; k < candidateSeeds; k++) pool1[k] = k;
+        for (int k = 0; k < dualCand; k++) pool2[k] = candidateSeeds + k;
+        std::stable_sort(pool1.begin(), pool1.end(), byScore);
+        std::stable_sort(pool2.begin(), pool2.end(), byScore);
+        if (dualRefine > 0) {
+            const int n1 = seedNumber - dualRefine;
+            refine.assign(pool1.begin(), pool1.begin() + n1);
+            refine.insert(refine.end(), pool2.begin(), pool2.begin() + dualRefine);
+            rest.assign(pool1.begin() + n1, pool1.end());
+            rest.insert(rest.end(), pool2.begin() + dualRefine, pool2.end());
+        } else {
+            std::vector<int> all(pool1);
+            all.insert(all.end(), pool2.begin(), pool2.end());
+            std::stable_sort(all.begin(), all.end(), byScore);
+            const int n = std::min(seedNumber, (int)all.size());
+            refine.assign(all.begin(), all.begin() + n);
+            rest.assign(all.begin() + n, all.end());
+        }
+        std::stable_sort(rest.begin(), rest.end(), byScore);
+        for (int k = candidateSeeds + dualCand; k < numStartAnchors; k++) rest.push_back(k);
+        int pos = numStartAnchors - 1;
+        for (int k : refine) startAnchorIndex[pos--] = k;
+        for (int k : rest) startAnchorIndex[pos--] = k;
+        refineTop = numStartAnchors;
+        refineIter = (int)refine.size();
+    }
 
     gaps[0] = 0;
     gaps[1] = 0;
@@ -412,9 +479,8 @@ Matcher::result_t LoLAlign::align(unsigned int dbKey, float* targetX, float* tar
     fwbwaln->resetParams(lolGo, lolGe, lolT);
     int startAnchor;
 
-    int refineIter = std::min(seedNumber, candidateSeeds);
     for (int startAnchorIter = 0; startAnchorIter < refineIter; startAnchorIter++) {
-        startAnchor = startAnchorIndex[candidateSeeds - startAnchorIter - 1];
+        startAnchor = startAnchorIndex[refineTop - startAnchorIter - 1];
         bool addSeq = false;
         // lolScoreMatrix starts from 0 again
         fwbwGapsPrev.clear();

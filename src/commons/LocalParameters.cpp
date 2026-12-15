@@ -66,6 +66,10 @@ LocalParameters::LocalParameters() :
         PARAM_STRUCTTY_SS(PARAM_STRUCTTY_SS_ID, "--structty-ss", "StrucTTY secondary structure", "Show secondary structure (helix/sheet) in the StrucTTY viewer", typeid(bool), (void *) &structtyShowStructure, "", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
         PARAM_CANDIDATE_SEEDS(PARAM_CANDIDATE_SEEDS_ID, "--candidate-seeds", "Candidate seeds", "Number of candidate seeds to consider for expansion", typeid(int), (void *) &candidateSeeds, "^([1-9][0-9]?|100)$"),
         PARAM_REFINE_SEEDS(PARAM_REFINE_SEEDS_ID, "--refine-seeds", "Refine seeds", "Whether to refine seeds by re-aligning top candidate seeds and picking the best one for expansion", typeid(int), (void *) &refineSeeds, "^([1-9][0-9]?|100)$"),
+        PARAM_DUAL_CANDIDATE_SEEDS(PARAM_DUAL_CANDIDATE_SEEDS_ID, "--dual-candidate-seeds", "Dual seed candidates", "Candidate seeds from a second start-anchor forward-backward pass with a higher gap open (0: disabled).\nThe first pass finds long near-diagonal seeds; the second reaches domains far off the main diagonal", typeid(int), (void *) &dualCandidateSeeds, "^([0-9]|[1-9][0-9]|100)$"),
+        PARAM_DUAL_REFINE_SEEDS(PARAM_DUAL_REFINE_SEEDS_ID, "--dual-refine-seeds", "Dual seeds to refine", "How many of the refined seeds are taken from the second pass.\n>0: refine --refine-seeds from the first pass plus this many from the second\n 0: refine the best --refine-seeds of both pools together", typeid(int), (void *) &dualRefineSeeds, "^([0-9]|[1-9][0-9]|100)$"),
+        PARAM_DUAL_SEED_GAP_OPEN(PARAM_DUAL_SEED_GAP_OPEN_ID, "--dual-seed-gap-open", "Dual seed gap open cost", "Gap open cost of the second start-anchor pass (the first uses 6)", typeid(float), (void *) &dualSeedGapOpen, "^[0-9]*(\\.[0-9]+)?$"),
+        PARAM_DUAL_SEED_GAP_EXTEND(PARAM_DUAL_SEED_GAP_EXTEND_ID, "--dual-seed-gap-extend", "Dual seed gap extension cost", "Gap extension cost of the second start-anchor pass (the first uses 3)", typeid(float), (void *) &dualSeedGapExtend, "^[0-9]*(\\.[0-9]+)?$"),
         PARAM_SUBMAT_12ST_SCALE(PARAM_SUBMAT_12ST_SCALE_ID, "--submat-12st-scale", "12st substitution matrix scale", "Scaling factor for 12st substitution matrix", typeid(float), (void *) &submat12stScale, "^[0-9]*(\\.[0-9]+)?$"),
         PARAM_SS_12ST(PARAM_SS_12ST_ID, "--ss-12st", "Include 12-state alphabet", "Include 12-state structural alphabet in _ss database:\n0: disable\n1: enable", typeid(bool), (void *) &useAuxScoring, ""),
         PARAM_USE_REVERSE_SCORE(PARAM_USE_REVERSE_SCORE_ID, "--use-reverse-score", "Use reverse score", "Subtract reverse alignment score from forward score:\n0: disable\n1: enable", typeid(int), (void *) &useReverseScore, "^[0-1]{1}$"),
@@ -172,6 +176,10 @@ LocalParameters::LocalParameters() :
     lolalign.push_back(&PARAM_MULTIDOMAIN);
     lolalign.push_back(&PARAM_CANDIDATE_SEEDS);
     lolalign.push_back(&PARAM_REFINE_SEEDS);
+    lolalign.push_back(&PARAM_DUAL_CANDIDATE_SEEDS);
+    lolalign.push_back(&PARAM_DUAL_REFINE_SEEDS);
+    lolalign.push_back(&PARAM_DUAL_SEED_GAP_OPEN);
+    lolalign.push_back(&PARAM_DUAL_SEED_GAP_EXTEND);
     lolalign.push_back(&PARAM_FWBW_SCALED_MODE);
     lolalign.push_back(&PARAM_MIN_SEQ_ID);
     lolalign.push_back(&PARAM_PRELOAD_MODE);
@@ -528,6 +536,10 @@ LocalParameters::LocalParameters() :
     multiDomain = 1;
     candidateSeeds = 10;
     refineSeeds = 3;
+    dualCandidateSeeds = 0;
+    dualRefineSeeds = 1;
+    dualSeedGapOpen = 30.0;
+    dualSeedGapExtend = 3.0;
 
     // view
     viewResults = false;

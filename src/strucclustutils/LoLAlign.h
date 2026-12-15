@@ -19,7 +19,9 @@
 
 class LoLAlign {
 public:
-    LoLAlign(unsigned int maxSeqLen, bool exact, int candidateSeeds, int refineSeeds);
+    LoLAlign(unsigned int maxSeqLen, bool exact, int candidateSeeds, int refineSeeds,
+             int dualCandidateSeeds = 0, int dualRefineSeeds = 1,
+             float dualSeedGapOpen = 30.0f, float dualSeedGapExtend = 3.0f);
     ~LoLAlign();
 
     void computeForwardScoreMatrix(
@@ -123,6 +125,16 @@ private:
     int seedNumber = 3;
     float startAnchorGo = -6.0;
     float startAnchorGe = -3.0;
+    // Dual seeding: a second start-anchor FwBw pass with a much higher gap open adds dualCand candidate seeds in the
+    // slots [candidateSeeds, candidateSeeds + dualCand). The first pass is in the "linear" regime, where the score
+    // grows with path length, so its seeds all come off one near-diagonal path; the second pass pays enough per gap
+    // that a short, well-matching segment far off the diagonal wins. Of the refined seeds, dualRefine come from the
+    // second pool (dualRefine <= 0: take the best seedNumber of both pools together).
+    bool dualSeed = false;
+    float dualGo = -30.0;
+    float dualGe = -3.0;
+    int dualCand = 0;
+    int dualRefine = 0;
     float startAnchorT = 2.0;
     int startAnchorLength = 3;
     float lolGo = -1.5;
