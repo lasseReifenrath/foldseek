@@ -1,0 +1,643 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{siunitx}
+\usepackage{caption}
+\usepackage{tikz}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+\sisetup{group-separator={,},group-minimum-digits=4}
+\captionsetup{font=small,labelfont=bf}
+
+\title{\textbf{LoL-align on GPUs:\\sensitive probabilistic protein structure alignment at GPU speed}}
+\author{Lasse Reifenrath \and \textit{[co-authors]}}
+\date{Draft, \today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+LoL-align aligns protein structures with posterior probabilities of a pair hidden Markov model that
+are iteratively re-computed with a learned, distance-difference-based local score (the LoL score). It is
+markedly more sensitive than TM-align, Dali and Foldseek, but its iterative refinement makes it
+computationally expensive on CPUs. We present a CUDA implementation of LoL-align that runs one
+alignment per GPU warp in a persistent megakernel. An exact mode reproduces the CPU output byte for
+byte; two fast modes use more accurate GPU arithmetic (\texttt{-{}-fast}) and, additionally, a
+GPU-friendly anchor-selection schedule (\texttt{-{}-turbo}). On a single consumer GPU (RTX~5070~Ti),
+\texttt{-{}-turbo} aligns the complete SCOPe40 all-vs-all set of 125.7~million pairs in 23~minutes with a
+superfamily sensitivity of 0.702, $13\times$ faster than the CPU implementation with 64 threads, and
+the 1.83~million candidate pairs of a full-length AlphaFold
+database (AFDB) benchmark in 4.4~minutes, $8.9\times$ faster than the CPU implementation on a
+128-thread server, at a mean cumulative G-score of 22.4 (CPU LoL-align 21.6, TM-align 16.0, Dali 15.1).
+Against the GPU structure aligner GTalign on the same GPU, LoL-align is faster on SCOPe40 and 42\%
+more sensitive on AFDB than GTalign's most accurate setting. An optional pre-score skips the refinement
+of unpromising pairs and shortens an exhaustive all-vs-all search by 23\% at a 0.4\% loss of superfamily
+sensitivity (40\% at 1.5\%).
+\end{abstract}
+
+%===================================================================================================
+\section{Introduction}
+
+Structure comparison underlies homology detection, function annotation and the organisation of the
+hundreds of millions of predicted structures now available~\cite{afdb,foldseek}. Tools trade speed for
+sensitivity: Foldseek~\cite{foldseek} compares structures as sequences of a structural alphabet (3Di) and
+is fast enough for database-scale searches, whereas superposition-based methods such as
+TM-align~\cite{tmalign} and Dali~\cite{dali} are more accurate but orders of magnitude slower.
+LoL-align~\cite{lolalign} closes much of this gap in sensitivity: it computes local alignments from
+posterior probabilities of a pair hidden Markov model (forward--backward algorithm) and refines them
+iteratively with the LoL score, a small neural network that scores the agreement of local
+inter-residue distances between the aligned structures. Its iterative refinement, however, makes it
+the slowest step of a Foldseek search with LoL-align.
+
+Graphics processors (GPUs) have accelerated sequence alignment by one to two orders of magnitude
+(CUDASW++~4.0~\cite{cudasw4}, MMseqs2-GPU~\cite{mmseqsgpu}), and GTalign~\cite{gtalign} brought
+GPU acceleration to TM-score-based structure alignment. LoL-align is harder to map to a GPU: every pair
+follows its own data-dependent sequence of refinement iterations, each consisting of a dynamic
+programming pass over a set of irregular gap rectangles, a network evaluation and a selection step.
+
+Here we describe a CUDA implementation of LoL-align (Fig.~\ref{fig:overview}). Our contributions are
+(i)~a persistent \emph{one-warp-per-pair} megakernel that executes the complete LoL-align algorithm on the
+GPU; (ii)~a warp-parallel forward--backward algorithm with per-row scaling and a bit-exact emulation of
+the CPU implementation; (iii)~fast modes with a GPU-friendly anchor-selection schedule and an optional
+pre-score; and (iv)~a benchmark against CPU LoL-align, TM-align, Dali, Foldseek and GTalign on the two
+benchmarks of the LoL-align paper.
+
+%===================================================================================================
+\section{Methods}
+
+\subsection{The LoL-align algorithm}
+
+\paragraph{Pair hidden Markov model.} LoL-align compares a query of $Q$ residues with a target of $T$
+residues. Each residue carries its amino acid and its 3Di state (Foldseek's structural alphabet); the
+substitution score of residues $i$ and $j$ is
+\begin{equation}
+  S_0(i,j) = 1.4\,\mathrm{BLOSUM62}(a_i,b_j) + 2.1\,\mathrm{3Di}(x_i,y_j).
+\end{equation}
+Scores define a local pair hidden Markov model with a match state $M$, a horizontal gap state $E$ and a
+vertical gap state $F$ (affine gaps, no direct $E\leftrightarrow F$ transitions). With gap open and
+extension penalties $\gamma_o,\gamma_e$, temperature $\tau$, $g_o=e^{\gamma_o/\tau}$ and
+$g_e=e^{\gamma_e/\tau}$, the forward recursion is
+\begin{align}
+  M(i,j) &= e^{S(i,j)/\tau}\,\big[\,1 + M(i{-}1,j{-}1) + E(i{-}1,j{-}1) + F(i{-}1,j{-}1)\,\big], \label{eq:m}\\
+  E(i,j) &= g_o\,M(i,j{-}1) + g_e\,E(i,j{-}1), \label{eq:e}\\
+  F(i,j) &= g_o\,M(i{-}1,j) + g_e\,F(i{-}1,j), \label{eq:f}
+\end{align}
+where the term $1$ lets an alignment start in any cell (local alignment). The partition function
+$Z=\sum_{i,j} M(i,j)$ sums over all local alignments ending anywhere. The backward recursion is the same
+recursion on reversed coordinates; with $\tilde B(i,j)$ the backward value of cell $(i,j)$ without its own
+emission factor, the posterior probability that residues $i$ and $j$ are aligned is
+\begin{equation}
+  P(i,j) = M(i,j)\,\tilde B(i,j)\,/\,Z . \label{eq:post}
+\end{equation}
+
+\paragraph{Seeding.} A first forward--backward pass over the full $Q\times T$ matrix with $S=S_0$
+($\gamma_o=-6$, $\gamma_e=-3$, $\tau=2$) gives the posteriors $P$. Ten candidate seeds are picked from the
+row maxima of $P$, alternately scanning the rows upwards and downwards. Each candidate $(X,Y)$ fixes a
+short diagonal of $2\cdot3+1$ start anchors around it and is scored by the maximal-sum segment
+(Kadane's algorithm) along its diagonal of the 3Di+AA scores plus the LoL contributions (Eq.~\ref{eq:lol})
+of the start anchors, with a bonus at the seed cell. The cells of each chosen candidate are removed from $P$ before the next one
+is picked, and the three best-scoring candidates are refined independently.
+
+\paragraph{LoL score.} The LoL score of a cell measures how well its local distances agree with those of
+the anchors already chosen. For every anchor $(a,b)$ and every cell $(i,j)$ whose query residue lies
+within \SI{20}{\angstrom} of $a$,
+\begin{equation}
+  L(i,j) \mathrel{+}= f\big(\lvert d^{q}_{ia} - d^{t}_{jb}\rvert,\; s(i-a)\big), \label{eq:lol}
+\end{equation}
+where $d^{q}$ and $d^{t}$ are C$_\alpha$ distances within the query and the target, $s$ is an encoding of
+the sequence separation and $f$ is a small network (two inputs, three ReLU units, one output).
+
+\paragraph{Refinement.} The anchors of a seed split the matrix into \emph{gap rectangles}: the residues
+between two consecutive anchors in the query and in the target. Each refinement iteration (i)~adds the
+LoL contributions of the anchors found in the previous iteration (Eq.~\ref{eq:lol}); (ii)~runs a
+forward--backward pass with $S=L$ ($\gamma_o=-1.5$, $\gamma_e=0$, $\tau=4$) separately over every gap
+rectangle; and (iii)~adds as new anchors, row by row, the first free cell (row and column not yet
+aligned) with $P > \max(P_{\max}, P_{\mathrm{floor}}) - 0.1$, where $P_{\max}$ is the largest posterior of
+the iteration and $P_{\mathrm{floor}}$ is 0.5 in the first and 0.7 in later iterations. If a rectangle's
+pass fails numerically (no valid posterior), it is repeated with the temperature raised by 2, up to
+$\tau=30$. Refinement ends when an iteration adds no anchor; a seed typically needs 10--20 iterations,
+each adding a few anchors.
+
+\paragraph{Scoring and multi-domain mode.} The refined seeds are scored by the LoL score and the 3Di+AA
+score of their alignments relative to the query's self score, and the best one is reported. In
+multi-domain mode a converged seed is extended: $S_0$ is added to its LoL matrix and the refinement is
+continued over the whole query, so that further domains can be aligned.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\small, node distance=4mm and 6mm,
+  box/.style={draw=black!35, rounded corners=2pt, fill=#1, minimum height=8mm, align=center, inner sep=3pt},
+  box/.default={black!3},
+  arr/.style={-{Stealth[length=2mm]}, black!55, line width=0.6pt}]
+  \node[box] (setup) {per-structure\\distances, self score};
+  \node[box=blue!8, right=of setup] (seed) {seed FwBw\\$Q\times T$, $S_0$};
+  \node[box=blue!8, right=of seed] (cand) {10 candidate seeds\\Kadane LoL score};
+  \node[box=orange!10, right=of cand] (pre) {pre-score\\(optional)};
+  \node[box=green!10, below=9mm of cand] (lol) {LoL update\\new anchors};
+  \node[box=green!10, right=of lol] (fwbw) {FwBw over\\gap rectangles};
+  \node[box=green!10, right=of fwbw] (sel) {anchor\\selection};
+  \node[box, left=16mm of lol] (final) {final score,\\alignment};
+  \draw[arr] (setup) -- (seed); \draw[arr] (seed) -- (cand); \draw[arr] (cand) -- (pre);
+  \draw[arr] (pre.south) |- ++(0,-3mm) -| (lol.north);
+  \draw[arr] (lol) -- (fwbw); \draw[arr] (fwbw) -- (sel);
+  \draw[arr] (sel.south) -- ++(0,-4mm) -| node[pos=0.25, below, font=\scriptsize]{new anchors: next iteration} (lol.south);
+  \draw[arr] (lol.west) -- (final.east) node[midway, above, font=\scriptsize]{converged};
+  \begin{scope}[on background layer]
+    \node[draw=black!25, dashed, rounded corners=4pt, fit=(lol)(fwbw)(sel), inner sep=4pt,
+          label={[font=\scriptsize, black!60]above right:refinement, 3 seeds}] {};
+  \end{scope}
+\end{tikzpicture}
+\caption{LoL-align as executed by one GPU warp. All phases of a pair run in one persistent kernel; the
+refinement loop (green) takes a pair-specific number of iterations. Seeding (blue) and the optional
+pre-score (orange) are shared by all modes.}
+\label{fig:overview}
+\end{figure}
+
+\subsection{Execution model: one warp per alignment}
+
+The work per pair is a long chain of dependent, data-dependent steps (seed pass, candidate selection,
+tens of refinement iterations with a variable number of rectangles), whereas a database search contains
+millions of independent pairs. We therefore assign one pair to one warp of 32 threads and parallelise
+within the pair only where the algorithm allows it: across the columns of a matrix row, across the
+cells of a LoL update, across rows in selection steps. All phases of Fig.~\ref{fig:overview} run in a
+single \emph{persistent} kernel: the GPU is filled with as many warps as can be resident (24 per
+streaming multiprocessor, limited by registers), and each warp repeatedly fetches the next pair from a
+global atomic counter until all pairs are done. The host orders the pairs of a batch by decreasing
+$Q\cdot T$ (longest processing time first), so that long pairs start early and the batch finishes
+evenly. The control flow of a pair is uniform across its warp; per-pair state (iteration, seed slot,
+temperature, matrix bounds) is kept in registers, everything of size $O(Q\cdot T)$ in device memory.
+
+\subsection{Memory}
+
+\begin{table}[t]
+\centering\small
+\caption{Device memory per pair (fast modes; $\lceil\cdot\rceil_{64}$: rounded up to a multiple of 64).}
+\label{tab:scratch}
+\begin{tabular}{lll}
+\toprule
+buffer & size & use \\
+\midrule
+LoL matrix $L$ / seed posteriors & $Q\cdot T$ floats & seed pass: $P$; refinement: $L$ (shared memory region) \\
+forward buffer & $Q\cdot\lceil T\rceil_{64}$ floats & forward mantissas for the backward pass \\
+forward scales & $Q\cdot T/2$ ints & power-of-two exponent per row segment \\
+anchor masks & $10\,(Q+T)$ bytes & one slot per seed (multi-domain: two) \\
+candidates & $2Q$ (column, $P$) & cells with $P>0.4$, at most two per row \\
+rows, rectangles, lists & $O(Q+T)$ & row summaries, gap rectangles, anchor lists \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Per-pair buffers (Table~\ref{tab:scratch}) are taken from a scratch pool that occupies about 60\% of the
+free device memory. Distance matrices are computed once per structure and shared by all its pairs when
+they fit (query distances are stored with the \SI{20}{\angstrom} cutoff applied); otherwise (AFDB) they
+are computed on the fly from the C$_\alpha$ coordinates with the same floating-point operations. Two
+allocators assign scratch to pairs; both serve allocations in pair order, so a large pair is never
+starved by smaller ones, and every block is returned when its pair is finished, which rules out
+deadlocks. A size-class allocator hands out blocks of quarter-octave size classes when a warp takes a
+pair (a free block of the class, fresh pool memory or a split larger block); a warp keeps its block while
+the class does not change, and each class has its own lock, which keeps allocation cheap at the
+\num{90000}~pairs/s of a SCOPe40 search. When the pool limits the number of pairs in flight (long
+proteins: more than 20\% of the $Q\cdot T$ work in pairs of which fewer fit into the pool than warps
+are resident), the rounding of the classes wastes scarce memory, and the host picks a best-fit
+allocator instead: a free list of (offset, size) blocks sorted by address, which a warp scans in
+parallel for the smallest block that holds the pair's exact scratch size; the block is returned as soon
+as the pair is finished and merged with its free neighbours. On AFDB this keeps 18 instead of 12 pairs
+in flight per SM compared with a static ring buffer (pairs packed back to back, each waiting for the
+earlier pairs whose region it reuses), 34\% more throughput. In the fast modes the posterior matrix of the seed pass shares memory with
+the LoL matrix, which is not needed until the refinement; the refinement keeps only candidate cells.
+
+\subsection{Warp-parallel forward--backward}
+
+\paragraph{Layout.} A rectangle of $R$ rows and $C$ columns is processed row by row. The columns are
+padded to $C_p = 32\,K\,n_c$ and split into $n_c$ chunks of $32K$ columns; lane $l$ of the warp owns $K\le 2$
+consecutive columns of a chunk. Within a row, $M$ (Eq.~\ref{eq:m}) and $F$ (Eq.~\ref{eq:f}) depend only on
+the previous row and are computed independently per lane. $E$ (Eq.~\ref{eq:e}) runs along the row:
+$E(j) = g_e E(j{-}1) + g_o M(j{-}1)$ is a composition of affine maps, which the warp resolves with a
+five-step prefix scan over shuffles; in the refinement $\gamma_e=0$, so the scan reduces to a plain
+prefix sum. A chunk processes all rows before the next chunk starts; per row it passes two boundary
+values to the next chunk (the $M+E+F$ sum of its last column for the diagonal term and the $E$ carry).
+
+\paragraph{Scaling without logarithms.} Forward values are sums over exponentially many paths: an
+alignment of 100 residues with $S/\tau\approx3$ per cell already contributes $e^{300}\approx2^{433}$,
+far beyond the float range ($\approx2^{\pm126}$). The CPU implementation therefore divides every
+16-column block by its maximum and stores the logarithm of each value plus a running offset, which
+costs two exponentials, one logarithm and three divisions per cell and pass, and limits the accuracy:
+a float logarithm of magnitude $\sim10^3$ carries an absolute error of $\sim10^{-4}$. Instead, every
+value is stored as a float mantissa and an integer power-of-two exponent shared by a \emph{segment},
+the $K$ columns of one lane in one row:
+\begin{equation}
+  X(i,j) = \hat X(i,j)\cdot 2^{\,s_i^\ell},\qquad X\in\{M,E,F\},\quad s_i^\ell\in\mathbb{Z}_{\ge0},
+  \label{eq:repr}
+\end{equation}
+where $\ell$ is the lane owning column $j$. Multiplying a float by $2^k$ only changes its exponent bits;
+it is exact as long as the result stays in the normal range. Changing the scale of a segment is
+therefore free of rounding error, the magnitude of a value lives in an exact integer, and every value
+keeps the full 24-bit precision of its mantissa, whatever its size.
+
+\paragraph{Scaled recursion.} The recursions (\ref{eq:m})--(\ref{eq:f}) are linear in the values of
+the previous row and column, apart from the constant 1 of the local start. Multiplying all values of a
+segment by $2^{-w}$ therefore leaves them valid if the constant is multiplied as well. Let
+$D=M+E+F$, let $s=s_{i-1}^\ell$ be the exponent of the segment in the previous row and $s^-$ that of
+its left neighbour (lane $\ell-1$, or the boundary value of the previous chunk), and let
+$w=\max(s,s^-)$ be the common exponent of the new segment. For its columns $j_0,\dots,j_0+K-1$,
+\begin{align}
+  \hat q(i,j) &= 2^{-w} + \hat D(i{-}1,j{-}1)\;2^{\,s'-w},\qquad s'=\begin{cases}s^- & j=j_0\\ s & \text{otherwise,}\end{cases} \label{eq:sq}\\
+  \hat M(i,j) &= e^{S(i,j)/\tau}\;\hat q(i,j), \label{eq:sm}\\
+  \hat F(i,j) &= 2^{\,s-w}\,\big[g_o\,\hat M(i{-}1,j) + g_e\,\hat F(i{-}1,j)\big], \label{eq:sf}\\
+  \hat E(i,j_0{+}t) &= g_e^{\,t}\,\hat c + \sum_{u<t} g_o\,g_e^{\,t-1-u}\,\hat M(i,j_0{+}u), \label{eq:se}
+\end{align}
+so that $X(i,j)=\hat X(i,j)\,2^{w}$ for $X\in\{M,E,F\}$. Here $\hat q$ is the bracket of
+Eq.~(\ref{eq:m}) before the emission factor, and $\hat c$ is the $E$ value entering the segment from the
+left (below). The factors $2^{s'-w}$, $2^{s-w}$ and $2^{-w}$ are exact powers of two.
+
+\paragraph{Combining exponents.} Values on different exponents are added with
+\begin{equation}
+  (a,\alpha)\oplus(b,\beta) = \big(a\,2^{\alpha-\gamma} + b\,2^{\beta-\gamma},\;\gamma\big),\qquad
+  \gamma=\max(\alpha,\beta), \label{eq:oplus}
+\end{equation}
+which rounds only in the addition. The $E$ carry $\hat c$ is the result of the warp scan along the row
+(Layout above) carried out in this arithmetic: lane $\ell$ contributes
+$x_\ell=\sum_{t} g_o\,g_e^{\,K-1-t}\,\hat M(i,j_0{+}t)$ on exponent $w$, contributions of lanes $d$
+positions further left are weighted by $g_e^{Kd}$, and five shuffle steps combine them with $\oplus$.
+If the carry arrives on a larger exponent $s_c>w$, the segment is lifted first ($\hat M,\hat F$ multiplied
+by $2^{w-s_c}$, $w\leftarrow s_c$). In the refinement $\gamma_e=0$, so all weights are 1 and the scan is
+a prefix sum of $(\text{value},\text{exponent})$ pairs.
+
+\paragraph{Renormalisation.} After the row, each lane rescales its segment so that its largest value
+lies in $[1,2)$:
+\begin{equation}
+  \mu=\max_{j}\max\big(\hat M,\hat E,\hat F\big)(i,j),\qquad
+  s_i^\ell=\max\big(0,\;w+\lfloor\log_2\mu\rfloor\big),\qquad
+  \hat X \leftarrow \hat X\cdot2^{\,w-s_i^\ell}. \label{eq:renorm}
+\end{equation}
+$\lfloor\log_2\mu\rfloor$ is read from the exponent field of $\mu$ (bits 23--30 minus 127), so the step
+uses integer operations and one exact multiplication per value.
+
+\paragraph{Why exponents never need to be negative.} The bracket of Eq.~(\ref{eq:m}) is at least 1, so
+$M(i,j)\ge e^{S(i,j)/\tau}$: the local-start term is the smallest contribution that can matter. Scaling
+is only ever needed downwards, for large values; values below 1 are ordinary floats (exponent 0). On
+a large exponent the constant $2^{-w}$ becomes negligible next to the other terms of the segment and may
+underflow to zero without effect. Keeping $s\ge0$ removes one direction of bookkeeping and lets the
+exponent follow the magnitude of each segment along the row, so that a row may hold a strongly aligned
+region next to an unaligned one, which a single exponent per row could not represent (their values can
+differ by more than $2^{254}$).
+
+\paragraph{Partition function and posteriors.} During the forward pass every lane accumulates
+\begin{equation}
+  (m_Z,e_Z)\;\leftarrow\;(m_Z,e_Z)\oplus\Big(\textstyle\sum_j\hat M(i,j),\;s_i^\ell\Big), \label{eq:z}
+\end{equation}
+and a warp reduction with $\oplus$ gives $Z=m_Z\,2^{e_Z}$ with $m_Z\in[1,2)$, i.e.\
+$\log_2Z=e_Z+\log_2m_Z$. The forward pass stores
+$\hat M$ and $s_i^\ell$. The backward pass is the same recursion on reversed coordinates; the padding to
+$C_p$ makes its segments coincide with those of the forward pass. Its bracket $\hat q^{\,b}(i,j)$ on
+exponent $w_b$ is exactly $\tilde B(i,j)$ of Eq.~(\ref{eq:post}) (the backward value without the cell's
+own emission), so as soon as it is known,
+\begin{equation}
+  P(i,j) = \hat M(i,j)\;\hat q^{\,b}(i,j)\;2^{\,s_i^\ell + w_b - e_Z - \log_2 m_Z}, \label{eq:spost}
+\end{equation}
+with the integer part of the exponent kept exact: one \texttt{exp2} per row segment and two
+multiplications per cell, no stored backward matrix and no division by the emission factor. The seed
+pass writes the full posterior matrix; during the refinement the backward pass keeps only the cells with
+$P>0.4$, which are the only ones the selection can use (at most two per row, since the posteriors of a
+row sum to at most 1), and the row's maximum.
+
+\paragraph{One exponent per row.} Rectangles of up to 64 columns (one chunk, $K\le2$) use a single
+exponent per row for the whole warp. The $E$ scan then needs no exponent alignment and reduces to a
+shuffle-add, and renormalisation is lazy: a warp vote triggers it only when some value leaves
+$[2^{-64},2^{64}]$. Since one exponent cannot hold two far-apart regions of a row, the backward pass
+flags a cell if one of its two factors in Eq.~(\ref{eq:spost}) is below $2^{-120}$ of its scale while the
+other could still make $P>10^{-5}$; the rectangle is then recomputed with per-segment exponents.
+
+\paragraph{Cost.} Per cell and pass the scheme needs one exponential ($e^{S/\tau}$), a few fused
+multiply-adds and, per segment, a handful of integer operations; no logarithm and no division. The
+posterior costs two multiplications per cell. Algorithm~\ref{alg:scaled} summarises one row step of a
+lane.
+
+\begin{algorithm}[t]
+\caption{Scaled forward step of lane $\ell$ in row $i$ (columns $j_0,\dots,j_0{+}K{-}1$; one chunk).}
+\label{alg:scaled}
+\small
+\begin{algorithmic}[1]
+\Require previous-row mantissas $\hat M,\hat E,\hat F$ of the segment on exponent $s$;
+  left neighbour's previous-row sum $\hat d^-=\hat D(i{-}1,j_0{-}1)$ on exponent $s^-$; scores $S(i,\cdot)$
+\State $w \gets \max(s,s^-)$
+\For{$t=0,\dots,K-1$} \Comment{independent per column}
+  \State $\hat q_t \gets 2^{-w} + \begin{cases}\hat d^-\,2^{\,s^--w} & t=0\\ (\hat M+\hat E+\hat F)_{t-1}\,2^{\,s-w} & t>0\end{cases}$
+  \State $\hat M'_t \gets e^{S(i,j_0+t)/\tau}\,\hat q_t$ \Comment{the only exponential}
+  \State $\hat F'_t \gets 2^{\,s-w}\,(g_o\hat M_t + g_e\hat F_t)$
+\EndFor
+\State $x \gets \sum_t g_o\,g_e^{\,K-1-t}\,\hat M'_t$ \Comment{segment's own $E$ contribution}
+\State $(\hat c,s_c) \gets$ exclusive warp scan of $(x,w)$ with $\oplus$ (Eq.~\ref{eq:oplus}), weights $g_e^{K}$ per lane
+\If{$s_c>w$} \State $\hat M',\hat F' \gets 2^{\,w-s_c}\,(\hat M',\hat F')$;\ \ $w\gets s_c$ \Comment{lift to the carry's exponent} \EndIf
+\State $e \gets \hat c\,2^{\,s_c-w}$
+\For{$t=0,\dots,K-1$} \State $\hat E'_t \gets e$;\ \ $e \gets g_e\,e + g_o\,\hat M'_t$ \Comment{Eq.~(\ref{eq:se})} \EndFor
+\State $\mu \gets \max_t \max(\hat M'_t,\hat E'_t,\hat F'_t)$;\ \ $s_i^\ell \gets \max(0,\,w+\lfloor\log_2\mu\rfloor)$ \Comment{exponent bits of $\mu$}
+\State $(\hat M,\hat E,\hat F) \gets 2^{\,w-s_i^\ell}\,(\hat M',\hat E',\hat F')$;\ \ $s\gets s_i^\ell$ \Comment{exact}
+\State store $\hat M$ and $s$ for the backward pass;\ \ $(m_Z,e_Z) \gets (m_Z,e_Z)\oplus(\textstyle\sum_t\hat M_t,\,s)$
+\State pass $\hat D=(\hat M+\hat E+\hat F)_{K-1}$ on exponent $s$ to lane $\ell+1$ (shuffle) for row $i+1$
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Numerical safeguards.} A pass is flagged if any value becomes NaN or infinite, $Z$ is not
+finite, or a posterior exceeds $1+10^{-3}$. A flagged refinement pass is treated like a failed CPU pass
+(temperature retry); a flagged seed pass is recomputed with the exact emulation. The fast
+forward--backward is accurate to $\sim10^{-6}$ against a double-precision log-space reference.
+
+\subsection{Bit-exact emulation of the CPU forward--backward}
+
+The CPU implementation processes the matrix in blocks of 16 columns with AVX2 vectors of eight floats,
+in log-space with library exponentials and logarithms. Exact mode reproduces this computation operation
+by operation. A warp is split into two groups of 16 lanes; a group owns one 16-column block, lane $c$ playing
+the role of column $c$, i.e.\ lane $c \bmod 8$ of SIMD vector $\lfloor c/8\rfloor$. Per-column operations
+therefore run in the CPU's order; cross-column operations (row maxima, the prefix sums of the gap state)
+are reproduced with shuffles in exactly the CPU's order of additions, and the two groups process
+alternating blocks as a wavefront. The scalar \texttt{expf}/\texttt{logf} of the C library were ported
+with their tables and verified over all $2^{32}$ inputs, and floating-point contractions into fused
+multiply--adds were matched to those of the compiled CPU code. If a NaN or infinite value appears, the
+rectangle is recomputed by a serial single-thread emulation, so that NaN propagation matches as well.
+
+\subsection{LoL update}
+
+New anchors are processed in batches of 32, staged in shared memory. For every row of the gap
+rectangles, the warp first builds a 32-bit mask of the batch anchors within \SI{20}{\angstrom}
+(query distance $>0$); rows without a contributing anchor are not touched. The cells of the remaining
+rows are distributed over the lanes (two cells per lane, which gives two independent accumulation
+chains); each cell visits only the set bits of its row mask, in anchor order, so the sums are added in
+the same order as on the CPU, and the network $f$ is evaluated with the CPU's operation order (including
+the different contraction of its vectorised body and scalar tail). This keeps the LoL matrix
+bit-identical to the CPU's in all modes.
+
+\subsection{Seeding, rectangles and anchor selection}
+
+\paragraph{Seeding.} $S_0$ is computed on the fly from the substitution tables in shared memory instead
+of being stored. Row summaries (maximum and position per row) are computed with vector loads; the
+alternating candidate scans run warp-parallel over 32 rows at a time with the CPU's tie-breaking and early
+exit; the LoL scores along a candidate's diagonal are accumulated per cell in registers; only rows
+whose maximum was among the removed cells are summarised again.
+
+\paragraph{Gap rectangles.} The CPU walks the anchor masks residue by residue, pairing the $k$-th anchored
+query row with the $k$-th anchored target column. On the GPU the warp first computes, for every residue,
+the end of its run of anchored or unanchored residues (ballot and prefix operations); the walk then jumps
+over whole runs and yields the same rectangles, including the CPU's handling of the last rectangle.
+
+\paragraph{Anchor selection.} The CPU rule is sequential: rows in ascending order, each taking the first
+free column above the threshold. When the threshold exceeds 0.5 the rows can decide independently: at
+most one cell per row and per column can qualify, and two qualifying cells can never cross, because the
+corresponding events are mutually exclusive and their posteriors would sum to more than 1. All rows are
+then processed in parallel and the result is verified (columns strictly increasing in row order); the
+sequential rule is used otherwise (first iteration with a low threshold, rounding).
+
+\subsection{Modes}
+
+\emph{Exact} uses the emulated forward--backward everywhere and reproduces the CPU output byte for byte.
+\emph{Hybrid} emulates only the seed pass. \emph{Fast} uses the GPU forward--backward in all passes. Its
+posteriors are more accurate than the CPU's (relative error $\sim10^{-7}$ instead of $\sim10^{-3}$), which
+decides near-tied seeds differently in 29\% of the pairs without changing the sensitivity
+(Table~\ref{tab:scope}). \emph{Turbo} additionally changes the anchor selection for fewer, larger
+iterations. In single-domain mode, the threshold is applied per rectangle (relative to that
+rectangle's maximum) in the first two iterations; afterwards every candidate cell with $P\ge0.7$ is
+added at once. Rows that have received no LoL contribution are treated as gap-only rows (an alignment
+can only pass them vertically, at the cost of a gap), which removes them from the forward--backward
+work. Each seed is refined for at most eight iterations. In multi-domain mode only the per-rectangle
+threshold and the gap-only rows are used, since the iteration cap and the bulk selection cost
+sensitivity on full-length proteins. The optional \emph{pre-score} ends a pair after seeding when the
+Kadane LoL score of its best candidate seed is below a threshold $\theta$; the pair then keeps its seed
+anchors.
+
+\subsection{Host pipeline}
+
+The host reads the Foldseek databases, transfers all structures once, and processes the pairs in
+batches of one million. For each batch it sorts the pairs, assigns scratch, uploads the job list and
+launches the persistent kernel. The kernel returns per pair the scores and the aligned residue lists
+(16-bit positions); the CIGAR string, coverage, sequence identity and e-value are assembled on the CPU
+exactly as in Foldseek. The next batch is prepared and launched before the results of the current one
+are downloaded; uploads, kernels and downloads use separate CUDA streams, so the GPU does not idle
+between batches, and the records of one batch are written while the next one runs.
+
+%===================================================================================================
+\section{Benchmarks}
+
+\paragraph{SCOPe40.} 11,211 SCOPe domains (Foldseek's SCOPe40 benchmark), searched all-vs-all
+(125.7~million pairs) in single-domain mode. For each query, sensitivity at the family, superfamily and
+fold level is the fraction of true positives ranked before the first false positive (a different fold);
+3,566 queries contribute. We also report the 6.77~million pairs that pass Foldseek's prefilter.
+
+\paragraph{AFDB full-length.} The benchmark of the LoL-align paper: 2,000 AFDB cluster representatives,
+each aligned to its $\le$2,000 Foldseek hits (1,825,772 pairs, mean lengths 379 and 413), in multi-domain
+mode. Alignments are scored with the paper's scorer: $G=\sqrt{\mathrm{LDDT}\cdot \mathrm{LDDT}\,L_\mathrm{aln}/L_q}$
+over residues with pLDDT $\ge50$. The cumulative G-score of a query sums $(G-0.5)/0.5$ over its hits in
+the tool's ranking order up to the first hit with $G<0.5$; alignment quality sums the same term over all
+hits with $G\ge0.5$, independent of the ranking. Relative values divide each query's value by the best
+tool's value on that query.
+
+\paragraph{Hardware and other tools.} GPU runs used one NVIDIA RTX~5070~Ti (16~GB, CUDA 12.9). Results
+and runtimes of CPU LoL-align, TM-align, Dali and Foldseek are those of the LoL-align paper (SCOPe40:
+64 threads; AFDB: one 128-thread server, TM-align and Dali as summed core-hours divided by 128). GTalign~1.1.0~\cite{gtalign} ran on the same GPU on
+C$_\alpha$ structures, ranked by query-normalised TM-score (better than its default order on both
+benchmarks), with the minimum length lowered to 3 residues. On AFDB it was run once per query against
+that query's candidates; its alignment boundaries were off by one residue in $\sim$3\% of the hits and
+were corrected using the sequences. Differences between the GPU modes and the published CPU results stem
+from the current Foldseek code base on which the GPU implementation is based; on this code base exact
+mode reproduces the CPU output byte for byte.
+
+%===================================================================================================
+\section{Results}
+
+\subsection{Exactness}
+Exact mode produced byte-identical output to the CPU implementation on all tested sets (a 900-pair
+example set in both modes and 60,000 SCOPe40 pairs). Hybrid mode agrees on 99\% of the output lines and
+fast mode on 71\% (near-tied seeds), with unchanged sensitivity (Table~\ref{tab:scope}).
+
+\subsection{SCOPe40}
+\texttt{-{}-turbo} aligns all 125.7~million pairs in 23.2~minutes (\num{90266}~pairs/s) with
+sensitivities of 0.917, 0.702 and 0.233 at the family, superfamily and fold level
+(Table~\ref{tab:scope}, Fig.~\ref{fig:scope}), on par with CPU LoL-align (0.916, 0.699, 0.225), whose
+reported all-vs-all runtime is 13$\times$ longer, and well above TM-align, Dali, Foldseek and GTalign.
+GTalign on the same GPU needs 30.0~minutes at its fastest speed level and 53.8~minutes at its default.
+On the Foldseek-prefiltered pairs, \texttt{-{}-turbo} needs 141~s for 6.77~million alignments.
+
+\begin{table}[t]
+\centering\small
+\caption{SCOPe40 (single-domain). Sensitivity up to the first false positive (mean over 3,566 queries) and
+runtime. GPU: RTX~5070~Ti, wall time including loading. CPU runtimes as reported in the LoL-align paper
+(64 threads).}
+\label{tab:scope}
+\begin{tabular}{llcccrr}
+\toprule
+pairs & method & family & superfamily & fold & runtime & pairs/s \\
+\midrule
+\multirow{11}{*}{all-vs-all, 125.7M}
+ & LoL-align GPU \texttt{-{}-turbo} & \textbf{0.917} & 0.702 & 0.233 & 23.2 min & \num{90266} \\
+ & \quad + pre-score $\theta=133$\textsuperscript{a} & 0.915 & 0.699 & 0.231 & 18.8 min & \num{111451} \\
+ & \quad + pre-score $\theta=166$\textsuperscript{a} & 0.910 & 0.691 & 0.227 & 14.7 min & \num{142848} \\
+ & LoL-align GPU \texttt{-{}-fast} & \textbf{0.917} & \textbf{0.703} & 0.233 & 32.9 min & \num{63774} \\
+ & LoL-align GPU exact & 0.916 & 0.702 & \textbf{0.234} & 1.74 h & \num{20052} \\
+ & LoL-align CPU & 0.916 & 0.699 & 0.225 & 5.0 h & \\
+ & TM-align & 0.894 & 0.636 & 0.183 & 17.3 h & \\
+ & Dali & 0.889 & 0.651 & 0.182 & 34.2 h & \\
+ & GTalign (GPU, speed 13) & 0.795 & 0.492 & 0.097 & 30.0 min & \num{69723} \\
+ & GTalign (GPU, default) & 0.800 & 0.510 & 0.110 & 53.8 min & \num{38932} \\
+ & Foldseek & 0.852 & 0.544 & 0.110 & 42 s & \\
+\midrule
+\multirow{3}{*}{prefilter, 6.77M}
+ & LoL-align GPU \texttt{-{}-turbo} & 0.893 & 0.667 & 0.218 & 141 s & \num{48162} \\
+ & LoL-align GPU \texttt{-{}-fast} & 0.893 & 0.669 & 0.218 & 218 s & \num{31087} \\
+ & LoL-align GPU hybrid & 0.892 & 0.668 & 0.218 & & \\
+\bottomrule
+\end{tabular}\\[2pt]
+\footnotesize\textsuperscript{a}\,measured with an earlier build (24.5~min without pre-score).
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/fig_scope_sensitivity.pdf}
+\caption{SCOPe40 all-vs-all: per-query sensitivity up to the first false positive, queries sorted by
+sensitivity. LoL-align GPU (\texttt{-{}-turbo}) and CPU LoL-align overlap at all three levels.}
+\label{fig:scope}
+\end{figure}
+
+\subsection{AFDB full-length benchmark}
+On the 1.83~million AFDB candidate pairs, \texttt{-{}-turbo} needs 4.4~minutes (\num{6964}~pairs/s), against
+38.8~minutes for CPU LoL-align on a 128-thread server, and reaches a mean cumulative G-score of 22.4
+(Table~\ref{tab:afdb}, Fig.~\ref{fig:pareto}). TM-align (16.0), Dali (15.1) and GTalign (14.9--15.8) lie far
+below, at runtimes between 3~minutes (GTalign's fastest setting, GPU compute time) and 6.5~hours (Dali).
+In the per-query relative measures used in the LoL-align paper (Fig.~\ref{fig:afdbrel}), LoL-align
+reaches 0.85 of the best tool's cumulative G-score per query and 0.81 of its alignment quality; the next
+best methods reach 0.58 (Dali) and 0.68 (Dali), respectively. GTalign's most exhaustive setting is on par
+with TM-align (0.55/0.62), in line with its TM-scores, which agree with TM-align's
+($r=0.998$ on the shared pairs).
+
+\begin{table}[t]
+\centering\small
+\caption{AFDB full-length benchmark (multi-domain, 1,825,772 pairs, 2,000 queries). Mean cumulative
+G-score (sensitivity), mean alignment quality, relative values (per query divided by the best tool) and
+runtime of the alignment step.}
+\label{tab:afdb}
+\begin{tabular}{lccccl}
+\toprule
+method & cum.\ G & aln.\ quality & rel.\ cum.\ G & rel.\ quality & runtime \\
+\midrule
+LoL-align GPU \texttt{-{}-fast} & \textbf{22.56} & \textbf{24.66} & \textbf{0.86} & \textbf{0.82} & 5.8 min, 1 GPU \\
+LoL-align GPU \texttt{-{}-turbo} & 22.42 & 24.51 & 0.85 & 0.81 & 4.4 min, 1 GPU \\
+LoL-align CPU & 21.62 & 24.19 & 0.83 & 0.80 & 38.8 min, 128 threads \\
+TM-align & 16.03 & 20.81 & 0.55 & 0.61 & 78 min, 128 threads \\
+Dali & 15.11 & 21.77 & 0.58 & 0.68 & 6.5 h, 128 threads \\
+GTalign (exhaustive)\textsuperscript{a} & 15.79 & 21.04 & 0.55 & 0.62 & 56 min, 1 GPU\textsuperscript{b} \\
+GTalign (default) & 15.38 & 18.90 & 0.52 & 0.56 & 7.3 min, 1 GPU\textsuperscript{b} \\
+GTalign (speed 13) & 14.85 & 17.88 & 0.51 & 0.54 & 3.2 min, 1 GPU\textsuperscript{b} \\
+Foldseek & 9.06 & 18.64 & 0.43 & 0.56 & 32 s, 128 threads \\
+\bottomrule
+\end{tabular}\\[2pt]
+\footnotesize\textsuperscript{a}\,\texttt{-{}-speed=0 -{}-pre-score=0}. \textsuperscript{b}\,GTalign's
+reported compute time; one run per query added 14--15~min of start-up and I/O.
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/fig_pareto.pdf}
+\caption{Sensitivity versus runtime. Left: SCOPe40 all-vs-all, superfamily sensitivity. Right: AFDB
+full-length benchmark, mean cumulative G-score. Squares: GPU runs on one RTX~5070~Ti (this work);
+circles: CPU runtimes reported in the LoL-align paper. GTalign: compute time on AFDB.}
+\label{fig:pareto}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/fig_afdb_relative.pdf}
+\caption{AFDB full-length benchmark: relative sensitivity (left) and relative alignment quality (right),
+each query's value divided by the best tool on that query and averaged over the 2,000 queries.}
+\label{fig:afdbrel}
+\end{figure}
+
+\subsection{Runtime and where the time goes}
+For the SCOPe40 all-vs-all search (125.7~million pairs), a single GPU outpaces the CPU methods running
+on 64 threads by one to two orders of magnitude (Fig.~\ref{fig:speed}): \texttt{-{}-turbo} needs
+23.2~minutes, against 5.0~hours for CPU LoL-align ($13\times$), 17.3~hours for TM-align ($45\times$) and
+34.2~hours for Dali ($88\times$). Exact mode, which reproduces the CPU output, needs 1.74~hours ($2.9\times$) and \texttt{-{}-fast}
+32.9~minutes ($9.2\times$). With the pre-score, the search takes 18.8 ($\theta=133$)
+or 14.7~minutes ($\theta=166$), $16$--$21\times$ faster than CPU LoL-align. Only Foldseek (42~s) is
+faster. Refinement dominates the GPU time: forward--backward passes over gap rectangles take 42--45\%,
+the LoL update 30--32\%, and seeding 17--23\%. Both phases are limited by memory latency rather than
+arithmetic: a pair's sequential chain of dependent row steps and scattered distance loads leaves the
+GPU's issue slots about half idle.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/fig_speed.pdf}
+\caption{Left: runtime of the SCOPe40 all-vs-all search (125.7~million pairs); blue: LoL-align GPU on one
+RTX~5070~Ti (this work); gray: GTalign on the same GPU and the CPU methods on 64 threads (reported in the
+LoL-align paper). Right: share of GPU warp time per phase for \texttt{-{}-turbo}.}
+\label{fig:speed}
+\end{figure}
+
+\subsection{Pre-score}
+On an exhaustive all-vs-all search most pairs are unrelated. With the pre-score, \texttt{-{}-turbo} skips the
+refinement of pairs whose best seed scores below $\theta$: $\theta=133$ shortens the SCOPe40 all-vs-all
+run from 24.5 to 18.8~minutes (same build) at $-0.4\%$ superfamily sensitivity, $\theta=166$ to
+14.7~minutes at $-1.5\%$ (Fig.~\ref{fig:prescore}). On Foldseek-prefiltered candidates the gain is
+smaller (AFDB: $+4\%$ throughput at $\theta=166$ without loss, $+20\%$ at $\theta=300$ at $-0.5\%$
+cumulative G-score), because the prefilter has already removed most of the pairs the pre-score would
+skip, and the raw seed score grows with protein length, so thresholds are dataset-specific.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/fig_prescore.pdf}
+\caption{Pre-score threshold $\theta$: throughput versus sensitivity for \texttt{-{}-turbo}. Left: SCOPe40
+all-vs-all (superfamily). Right: AFDB candidate pairs (mean cumulative G-score).}
+\label{fig:prescore}
+\end{figure}
+
+%===================================================================================================
+\section{Discussion}
+
+A single consumer GPU brings LoL-align from the slowest to one of the fastest accurate structure
+aligners: \texttt{-{}-turbo} searches SCOPe40 all-vs-all in 23~minutes and the AFDB benchmark in 4.4~minutes
+while keeping LoL-align's lead in sensitivity over TM-align, Dali and GTalign. Exact mode makes the GPU a
+drop-in replacement for the CPU implementation, \texttt{-{}-fast} keeps the algorithm unchanged with more
+accurate arithmetic, and \texttt{-{}-turbo} trades a small amount of sensitivity on SCOPe40 ($-0.2$
+superfamily points on the prefiltered pairs) for another 30--55\% of speed.
+
+\paragraph{Limitations.} The kernel uses only a fraction of the GPU's peak throughput: LoL-align's
+iterations are inherently sequential and irregular, and attempts to replace the gapped forward--backward
+refinement by DP-free, more GPU-native anchoring lost substantial sensitivity. Foldseek remains about an
+order of magnitude faster, so database-scale searches still rely on its prefilter. Scratch memory grows
+with $Q\cdot T$, which limits the number of long pairs in flight and rejects pairs whose matrices exceed
+the device memory. The turbo schedule and the pre-score thresholds were chosen on the SCOPe40 benchmark
+and should be validated on independent data; runtimes of TM-align, Dali and CPU LoL-align were taken from
+different hardware; and all GPU results were obtained on one GPU model.
+
+\paragraph{Availability.} \textit{[Foldseek integration (\texttt{-{}-gpu}) and code availability.]}
+
+%===================================================================================================
+\begin{thebibliography}{9}\small
+\bibitem{lolalign} L.~Reifenrath \emph{et al.} LoL-align: sensitive and fast probabilistic protein structure
+alignment. \emph{Nature Methods} (2026, in press).
+\bibitem{foldseek} M.~van Kempen \emph{et al.} Fast and accurate protein structure search with Foldseek.
+\emph{Nat.\ Biotechnol.} \textbf{42}, 243--246 (2024).
+\bibitem{tmalign} Y.~Zhang and J.~Skolnick. TM-align: a protein structure alignment algorithm based on the
+TM-score. \emph{Nucleic Acids Res.} \textbf{33}, 2302--2309 (2005).
+\bibitem{dali} L.~Holm. Dali server: structural unification of protein families. \emph{Nucleic Acids Res.}
+\textbf{50}, W210--W215 (2022).
+\bibitem{gtalign} M.~Margelevi\v{c}ius. GTalign: spatial index-driven protein structure alignment,
+superposition, and search. \emph{Nat.\ Commun.} \textbf{15}, 7305 (2024).
+\bibitem{cudasw4} B.~Schmidt \emph{et al.} CUDASW++4.0: ultra-fast GPU-based Smith--Waterman protein
+sequence database search. \emph{BMC Bioinformatics} \textbf{25}, 342 (2024).
+\bibitem{mmseqsgpu} F.~Kallenborn \emph{et al.} GPU-accelerated homology search with MMseqs2.
+\emph{Nature Methods} (2025).
+\bibitem{afdb} M.~Varadi \emph{et al.} AlphaFold Protein Structure Database in 2024. \emph{Nucleic Acids
+Res.} \textbf{52}, D368--D375 (2024).
+\bibitem{lddt} V.~Mariani \emph{et al.} lDDT: a local superposition-free score for comparing protein
+structures and models. \emph{Bioinformatics} \textbf{29}, 2722--2728 (2013).
+\end{thebibliography}
+
+\end{document}

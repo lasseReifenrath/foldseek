@@ -51,7 +51,10 @@ LocalParameters::LocalParameters() :
         PARAM_STRUCTTY_SS(PARAM_STRUCTTY_SS_ID, "--structty-ss", "StrucTTY secondary structure", "Show secondary structure (helix/sheet) in the StrucTTY viewer", typeid(bool), (void *) &structtyShowStructure, "", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
         PARAM_CANDIDATE_SEEDS(PARAM_CANDIDATE_SEEDS_ID, "--candidate-seeds", "Candidate seeds", "Number of candidate seeds to consider for expansion", typeid(int), (void *) &candidateSeeds, "^([1-9][0-9]?|100)$"),
         PARAM_REFINE_SEEDS(PARAM_REFINE_SEEDS_ID, "--refine-seeds", "Refine seeds", "Whether to refine seeds by re-aligning top candidate seeds and picking the best one for expansion", typeid(int), (void *) &refineSeeds, "^([1-9][0-9]?|100)$"),
-        PARAM_LOLALIGN_FWBW_SCALED(PARAM_LOLALIGN_FWBW_SCALED_ID, "--lolalign-fwbw-scaled", "LoLalign scaled FwBw", "Forward-backward arithmetic of LoLalign: 0: log-space blocks, 1: scaled mantissas with power-of-two exponents (faster, more accurate)", typeid(int), (void *) &lolalignFwbwScaled, "^[0-1]{1}$")
+        PARAM_LOLALIGN_FWBW_SCALED(PARAM_LOLALIGN_FWBW_SCALED_ID, "--lolalign-fwbw-scaled", "LoLalign scaled FwBw", "Forward-backward arithmetic of LoLalign: 0: log-space blocks, 1: scaled mantissas with power-of-two exponents (faster, more accurate)", typeid(int), (void *) &lolalignFwbwScaled, "^[0-1]{1}$"),
+        PARAM_LOLALIGN_GPU(PARAM_LOLALIGN_GPU_ID, "--lolalign-gpu", "LoLalign on GPU", "Run LoLalign on the GPU (needs a build with -DENABLE_LOLALIGN_GPU=ON or -DLOLALIGN_GPU_DIR): 0: CPU, 1: GPU exact (as the CPU), 2: GPU fast, 3: GPU turbo", typeid(int), (void *) &lolalignGpu, "^[0-3]{1}$"),
+        PARAM_LOLALIGN_PRE_SCORE(PARAM_LOLALIGN_PRE_SCORE_ID, "--lolalign-pre-score", "LoLalign pre-score", "GPU fast/turbo: skip the refinement of pairs whose best seed has a LoL score below this (e.g. 133; 0: off)", typeid(float), (void *) &lolalignPreScore, "^[0-9]*(\\.[0-9]+)?$"),
+        PARAM_LOLALIGN_GRADED(PARAM_LOLALIGN_GRADED_ID, "--lolalign-graded", "LoLalign graded refinement", "GPU fast/turbo: pairs whose best seed has a LoL score below this refine only that seed (e.g. 200-250; 0: off)", typeid(float), (void *) &lolalignGraded, "^[0-9]*(\\.[0-9]+)?$")
         {
     PARAM_ALIGNMENT_MODE.description = "How to compute the alignment:\n0: automatic\n1: only score and end_pos\n2: also start_pos and cov\n3: also seq.id";
     PARAM_ALIGNMENT_MODE.regex = "^[0-3]{1}$";
@@ -142,6 +145,9 @@ LocalParameters::LocalParameters() :
     lolalign.push_back(&PARAM_CANDIDATE_SEEDS);
     lolalign.push_back(&PARAM_REFINE_SEEDS);
     lolalign.push_back(&PARAM_LOLALIGN_FWBW_SCALED);
+    lolalign.push_back(&PARAM_LOLALIGN_GPU);
+    lolalign.push_back(&PARAM_LOLALIGN_PRE_SCORE);
+    lolalign.push_back(&PARAM_LOLALIGN_GRADED);
     lolalign.push_back(&PARAM_MIN_SEQ_ID);
     lolalign.push_back(&PARAM_PRELOAD_MODE);
     lolalign.push_back(&PARAM_MAX_REJECTED);
@@ -442,6 +448,9 @@ LocalParameters::LocalParameters() :
     candidateSeeds = 10;
     refineSeeds = 3;
     lolalignFwbwScaled = 1;
+    lolalignGpu = 0;
+    lolalignPreScore = 0.0f;
+    lolalignGraded = 0.0f;
 
     // view
     viewResults = false;

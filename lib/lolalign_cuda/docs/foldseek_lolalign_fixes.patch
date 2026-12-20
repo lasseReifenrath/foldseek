@@ -1,0 +1,216 @@
+diff --git a/src/strucclustutils/LoLAlign.cpp b/src/strucclustutils/LoLAlign.cpp
+index 49f612b4..fe7547b3 100644
+--- a/src/strucclustutils/LoLAlign.cpp
++++ b/src/strucclustutils/LoLAlign.cpp
+@@ -54,6 +54,8 @@ LoLAlign::LoLAlign(unsigned int maxSeqLen, bool computeExactScore, int candidate
+     startAnchorScores = new float[numStartAnchors];
+     anchorLength = new int[numStartAnchors];
+     newAnchorLength = new int[numStartAnchors];
++    newAnchorQuery = new int[maxSeqLen];
++    newAnchorTarget = new int[maxSeqLen];
+     gaps = new int[4]{0, 0, 0, 0};
+ 
+ 
+@@ -83,6 +85,8 @@ LoLAlign::~LoLAlign()
+     delete[] startAnchorScores;
+     delete[] anchorLength;
+     delete[] newAnchorLength;
++    delete[] newAnchorQuery;
++    delete[] newAnchorTarget;
+     delete[] gaps;
+     free(lolDist);
+     free(lolSeqDist);
+@@ -236,8 +240,8 @@ Matcher::result_t LoLAlign::align(unsigned int dbKey, float* targetX, float* tar
+             }
+         }
+         else{
+-            for (int i = queryLen - startAnchorLength -1; i > startAnchorLength; --i) {
+-                for (int j = targetLen - startAnchorLength -1; j > startAnchorLength; --j) {
++            for (int i = queryLen - startAnchorLength -1; i >= startAnchorLength; --i) {
++                for (int j = targetLen - startAnchorLength -1; j >= startAnchorLength; --j) {
+                     float alignProb = fwbwaln->getProbability(i, j);
+                     if (alignProb > maxScore) {
+                         maxScore = alignProb;
+@@ -264,10 +268,16 @@ Matcher::result_t LoLAlign::align(unsigned int dbKey, float* targetX, float* tar
+         lolScoreVec[std::min(maxIndexX, maxIndexY)] += 200;
+          
+         for (int i = -startAnchorLength; i < startAnchorLength; i++) {
++            // no candidate found (all probabilities 0): maxIndexX/Y = 0, rows outside the matrices
++            if (maxIndexX + i < 0 || maxIndexX + i >= queryLen || maxIndexY + i < 0 || maxIndexY + i >= targetLen) {
++                continue;
++            }
+             for (int j = 0; j < diagLength; j++) {
+                 if (distanceij[maxIndexX+i][startRow + j] > 0) {
+                     lolDist[j] = std::abs(distanceij[maxIndexX+i][startRow + j] - distancekl[maxIndexY+i][startCol+j]);
+-                    lolSeqDist[j] = std::copysign(1.0f, (maxIndexX+i - startRow + j)) * std::log(1 + std::abs((float)(maxIndexX+i - startRow + j)));
++                    // sequence separation of residues maxIndexX+i and startRow+j
++                    const int sep = (maxIndexX + i) - (startRow + j);
++                    lolSeqDist[j] = std::copysign(1.0f, sep) * std::log(1 + std::abs((float)sep));
+                 } else {
+                     lolDist[j] = -1;
+                     lolSeqDist[j] = -1;
+@@ -277,7 +287,7 @@ Matcher::result_t LoLAlign::align(unsigned int dbKey, float* targetX, float* tar
+             lolScore(lolDist, lolSeqDist, lolScoreVec, diagLength, hiddenLayer);
+         }
+         startAnchorScores[startAnchor] = maxSubArray(lolScoreVec, diagLength);
+-        alignStartAnchors(anchorQuery[startAnchor], anchorTarget[startAnchor], maxIndexX, maxIndexY,
++        alignStartAnchors(anchorQuery[startAnchor], anchorTarget[startAnchor], maxIndexX, maxIndexY, targetLen,
+                           &newAnchorLength[startAnchor], fwbwaln->getProbabiltyMatrix(), lolScoreMatrix);
+         anchorLength[startAnchor] = newAnchorLength[startAnchor];
+     }
+@@ -307,13 +317,28 @@ Matcher::result_t LoLAlign::align(unsigned int dbKey, float* targetX, float* tar
+             gaps[3] = 0;
+ 
+ 
++            if (iteration == 0) {
++                // seed anchors: one diagonal, so the k-th new query and target positions pair up
++                int n = 0, iq = 0, it = 0;
++                while (n < newAnchorLength[startAnchor]) {
++                    while (iq < queryLen && anchorQuery[startAnchor][iq] != 2) iq++;
++                    while (it < targetLen && anchorTarget[startAnchor][it] != 2) it++;
++                    if (iq == queryLen || it == targetLen) break;
++                    newAnchorQuery[n] = iq++;
++                    newAnchorTarget[n] = it++;
++                    n++;
++                }
++                newAnchorLength[startAnchor] = n;
++            }
++            // later iterations: newAnchorQuery/newAnchorTarget were filled by the anchor selection
++
+             while((gaps[1] < queryLen && gaps[3] < targetLen)){
+ 
+                 calcGap(anchorQuery[startAnchor], anchorTarget[startAnchor], gaps, queryLen, targetLen);
+                 
+ 
+                 if (gaps[0] != -1){
+-                    lolMatrix(anchorQuery[startAnchor], anchorTarget[startAnchor], newAnchorLength[startAnchor], gaps,
++                    lolMatrix(newAnchorQuery, newAnchorTarget, newAnchorLength[startAnchor], gaps,
+                               distanceij, distancekl, lolScoreMatrix, queryLen, targetLen, hiddenLayer, lolDist);
+                 }else{
+                     break;
+@@ -330,7 +355,7 @@ Matcher::result_t LoLAlign::align(unsigned int dbKey, float* targetX, float* tar
+                     anchorTarget[startAnchor][i] = 1;
+                 }
+             }
+-            newAnchorLength[0] = 0;
++            newAnchorLength[startAnchor] = 0;
+ 
+             gaps[0] = minLolMatrixIndex;
+             gaps[1] = 0;
+@@ -353,11 +378,11 @@ Matcher::result_t LoLAlign::align(unsigned int dbKey, float* targetX, float* tar
+                     maxP = std::max(maxP, fwbwaln->maxP);
+                     if(fwbwaln->maxP == 0){
+                         if (fwbwaln->temperature > 30){
+-                            fwbwaln->temperature = lolT;
++                            fwbwaln->resetParams(lolGo, lolGe, lolT);
+                             break;
+                         }
+                        
+-                        fwbwaln->temperature += 2;
++                        fwbwaln->resetParams(lolGo, lolGe, fwbwaln->temperature + 2);
+                         gaps[0] = 0;
+                         gaps[1] = 0;
+                         gaps[2] = 0;
+@@ -375,7 +400,9 @@ Matcher::result_t LoLAlign::align(unsigned int dbKey, float* targetX, float* tar
+                     break;
+                 }         
+             }
+-            fwbwaln->temperature = lolT;
++            if (fwbwaln->temperature != lolT) {
++                fwbwaln->resetParams(lolGo, lolGe, lolT);
++            }
+             newAnchorLength[startAnchor] = 0;
+ 
+             gaps[0] = minLolMatrixIndex;
+@@ -393,6 +420,8 @@ Matcher::result_t LoLAlign::align(unsigned int dbKey, float* targetX, float* tar
+                                 if (anchorQuery[startAnchor][i] == 0 && anchorTarget[startAnchor][j] == 0) {
+                                     anchorQuery[startAnchor][i] = 2;
+                                     anchorTarget[startAnchor][j] = 2;
++                                    newAnchorQuery[newAnchorLength[startAnchor]] = i;
++                                    newAnchorTarget[newAnchorLength[startAnchor]] = j;
+                                     anchorLength[startAnchor] += 1;
+                                     newAnchorLength[startAnchor] += 1;
+                                     break;
+@@ -673,11 +702,14 @@ Matcher::result_t LoLAlign::align(unsigned int dbKey, float* targetX, float* tar
+     return result;
+ 
+ }
+-void LoLAlign::alignStartAnchors(int* anchorQuery, int* anchorTarget, int maxQuery, int maxTarget,
++void LoLAlign::alignStartAnchors(int* anchorQuery, int* anchorTarget, int maxQuery, int maxTarget, int targetLen,
+                                  int* anchorLength, float** fwbwP, float** lolScoreMatrix) {
+ 
+     for (int i = maxQuery - this->startAnchorLength; i <= maxQuery + this->startAnchorLength; ++i) {
+         int maxInd = maxTarget + i - maxQuery;
++        if (i < 0 || i >= queryLen || maxInd < 0 || maxInd >= targetLen) {
++            continue;
++        }
+ 
+         anchorQuery[i] = 2;
+         anchorTarget[maxInd] = 2;
+@@ -803,7 +835,7 @@ void LoLAlign::initQuery(float* x, float* y, float* z, Sequence& qSeqAA, Sequenc
+     return;
+ }
+ 
+-void LoLAlign::lolMatrix(int* anchorQuery, int* anchorTarget, int anchorLength,
++void LoLAlign::lolMatrix(const int* newQuery, const int* newTarget, int anchorLength,
+      int* gaps, float** distanceij, float** distancekl, float** lolScoreMatrix,
+       int queryLen, int targetLen, float** hiddenLayer, float* dDist)
+ {
+@@ -812,22 +844,10 @@ void LoLAlign::lolMatrix(int* anchorQuery, int* anchorTarget, int anchorLength,
+     int gap1Start = gaps[2];
+     int gap1End = gaps[3];
+     float seqDist = 0.0;
+-    int anchorQ = 0;
+-    int anchorT = 0;
+ 
+     for (int i = 0; i < anchorLength; i++) {
+-        for (int aq = anchorQ + 1; aq < queryLen; aq++) {
+-            if (anchorQuery[aq] == 2) {
+-                anchorQ = aq;
+-                break;
+-            }
+-        }
+-        for (int at = anchorT + 1; at < targetLen; at++) {
+-            if (anchorTarget[at] == 2) {
+-                anchorT = at;
+-                break;
+-            }
+-        }
++        const int anchorQ = newQuery[i];
++        const int anchorT = newTarget[i];
+         
+ 
+         for (int j = gap0Start; j < gap0End; j++) {
+diff --git a/src/strucclustutils/LoLAlign.h b/src/strucclustutils/LoLAlign.h
+index 2b970c66..e1aa8c73 100644
+--- a/src/strucclustutils/LoLAlign.h
++++ b/src/strucclustutils/LoLAlign.h
+@@ -44,7 +44,7 @@ public:
+                             Sequence& tSeqAA, Sequence& tSeq3Di, int targetLen, SubstitutionMatrix& subMatAA, FwBwAligner* fwbwaln, int multiDomain);
+     float maxSubArray(float* nums, int numsSize);
+ 
+-    void alignStartAnchors(int* anchorQuery, int* anchorTarget, int maxQuery, int maxTarget, int* anchorLength, float** fwbwP, float** lolScoreMatrix);
++    void alignStartAnchors(int* anchorQuery, int* anchorTarget, int maxQuery, int maxTarget, int targetLen, int* anchorLength, float** fwbwP, float** lolScoreMatrix);
+     void indexSort(float* nums, int* index, int numsSize);
+ 
+ 
+@@ -59,7 +59,7 @@ public:
+                                             float** zm, float* zmax, float** zmBlock, float* zeBlock, float* zfBlock, int* gaps);
+     void calcDistMatrix(float* x, float* y, float* z, size_t len, float** d, bool cutoff);
+     float calcDiscore(int* anchorQuery, int* anchorTarget, int anchorLength);
+-    void lolMatrix(int* anchorQuery, int* anchorTarget, int anchorLength, int* gaps, float** distanceij, float** distancekl, float** lolScoreMatrix, int queryLen, int targetLen, float** hiddenLayer, float* dDist);
++    void lolMatrix(const int* newQuery, const int* newTarget, int anchorLength, int* gaps, float** distanceij, float** distancekl, float** lolScoreMatrix, int queryLen, int targetLen, float** hiddenLayer, float* dDist);
+     void lolScore(float* dist, float* dSeq, float* score, int length, float** hiddenLayer);
+     void setStartAnchorLength(int length) { startAnchorLength = length; }
+     
+@@ -104,6 +104,10 @@ private:
+     float* startAnchorScores;
+     int* anchorLength;
+     int* newAnchorLength;
++    // (query, target) positions of the anchors added last (status 2) for the seed being refined,
++    // in query order; consumed by lolMatrix
++    int* newAnchorQuery;
++    int* newAnchorTarget;
+     int* gaps;
+     float* lolDist;
+     float* lolSeqDist;

@@ -115,4 +115,17 @@ if(ENABLE_PROSTT5)
     set(CMAKE_SYSTEM_PROCESSOR ${CMAKE_SYSTEM_PROCESSOR_TMP})
 endif()
 
+# GPU LoL-align (--lolalign-gpu): bundled at lib/lolalign_cuda (requires the CUDA toolkit).
+# Enable with -DENABLE_LOLALIGN_GPU=ON (or point -DLOLALIGN_GPU_DIR=... to another checkout).
+option(ENABLE_LOLALIGN_GPU "Build GPU LoL-align (lib/lolalign_cuda, requires CUDA toolkit)" OFF)
+set(LOLALIGN_GPU_DIR "" CACHE PATH "lolalign_cuda source tree (GPU LoL-align)")
+if (ENABLE_LOLALIGN_GPU AND NOT LOLALIGN_GPU_DIR)
+    set(LOLALIGN_GPU_DIR "${CMAKE_CURRENT_SOURCE_DIR}/lib/lolalign_cuda")
+endif()
+if (LOLALIGN_GPU_DIR)
+    set(LOLCUDA_BUILD_REFERENCE OFF CACHE BOOL "" FORCE)
+    set(LOLCUDA_BUILD_METAL OFF CACHE BOOL "" FORCE)
+    add_subdirectory(${LOLALIGN_GPU_DIR} lolalign_cuda EXCLUDE_FROM_ALL)
+endif()
+
 add_subdirectory(src)

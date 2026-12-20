@@ -208,6 +208,9 @@ public:
     PARAMETER(PARAM_CANDIDATE_SEEDS)
     PARAMETER(PARAM_REFINE_SEEDS)
     PARAMETER(PARAM_LOLALIGN_FWBW_SCALED)
+    PARAMETER(PARAM_LOLALIGN_GPU)
+    PARAMETER(PARAM_LOLALIGN_PRE_SCORE)
+    PARAMETER(PARAM_LOLALIGN_GRADED)
 
     float tmScoreThr;
     int tmScoreThrMode;
@@ -252,6 +255,9 @@ public:
     int candidateSeeds;
     int refineSeeds;
     int lolalignFwbwScaled;
+    int lolalignGpu;
+    float lolalignPreScore;
+    float lolalignGraded;
 
     static std::vector<int> getOutputFormat(
         int formatMode, const std::string &outformat, bool &needSequences, bool &need3Di, bool &needBacktrace, bool &needFullHeaders,

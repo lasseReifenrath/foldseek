@@ -45,6 +45,7 @@ public:
     Matcher::result_t align(unsigned int dbKey, float* targetX, float* targetY, float* targetZ,
                             Sequence& tSeqAA, Sequence& tSeq3Di, int targetLen, SubstitutionMatrix& subMatAA, FwBwAligner* fwbwaln, int multiDomain);
     float maxSubArray(float* nums, int numsSize);
+    const float (*get3DiMatrix() const)[20] { return scoringMatrix3Di; }
 
     void alignStartAnchors(int* anchorQuery, int* anchorTarget, int maxQuery, int maxTarget, int* anchorLength, float** fwbwP, float** lolScoreMatrix, int targetLen);
     void indexSort(float* nums, int* index, int numsSize);

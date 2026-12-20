@@ -1,0 +1,1019 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -97,4 +97,12 @@
+     set(CMAKE_SYSTEM_PROCESSOR ${CMAKE_SYSTEM_PROCESSOR_TMP})
+ endif()
+ 
++# GPU LoL-align (--lolalign-gpu): path to the lolalign_cuda sources; needs the CUDA toolkit
++# (e.g. -DLOLALIGN_GPU_DIR=../lolalign_cuda -DCMAKE_CUDA_ARCHITECTURES=120)
++set(LOLALIGN_GPU_DIR "" CACHE PATH "lolalign_cuda source tree (GPU LoL-align)")
++if (LOLALIGN_GPU_DIR)
++    set(LOLCUDA_BUILD_REFERENCE OFF CACHE BOOL "" FORCE)
++    add_subdirectory(${LOLALIGN_GPU_DIR} lolalign_cuda EXCLUDE_FROM_ALL)
++endif()
++
+ add_subdirectory(src)
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -25,6 +25,11 @@
+         target_compile_definitions(foldseek-framework PUBLIC -DHAVE_CUDA=1)
+ endif()
+ 
++if(LOLALIGN_GPU_DIR)
++        target_link_libraries(foldseek-framework lolcuda)
++        target_compile_definitions(foldseek-framework PUBLIC -DHAVE_LOLALIGN_GPU=1)
++endif()
++
+ 
+ add_dependencies(foldseek-framework local-generated)
+ 
+--- a/lib/mmseqs/src/alignment/Fwbw.cpp
++++ b/lib/mmseqs/src/alignment/Fwbw.cpp
+@@ -1,4 +1,5 @@
+ #include "Fwbw.h"
++#include "FwbwScaled.h"
+ #include "Debug.h"
+ #include "DBReader.h"
+ #include "DBWriter.h"
+@@ -846,6 +847,13 @@
+ 
+ template<>
+ void FwBwAligner::runFwBw<false, 0>() {
++    if (scaled) {
++        static thread_local lolscaled::Workspace ws;
++        P = zm;
++        if (lolscaled::fwbw(scoreForward, (int)rowSeqLen, (int)colSeqLen, exp_go, exp_ge, zm, maxP, ws) == 0) {
++            return;
++        }
++    }
+     forward<false>();
+     backward<false>();
+     computeProbabilityMatrix<false>();
+--- a/lib/mmseqs/src/alignment/Fwbw.h
++++ b/lib/mmseqs/src/alignment/Fwbw.h
+@@ -69,6 +69,9 @@
+ 
+     float maxP;
+     float temperature;
++    // runFwBw<false, 0>: scaled-mantissa forward-backward (FwbwScaled.h) instead of the log-space
++    // blocks; falls back to the latter when a call overflows
++    bool scaled = false;
+ 
+ private:
+ 
+--- a/lib/mmseqs/src/alignment/FwbwScaled.h
++++ b/lib/mmseqs/src/alignment/FwbwScaled.h
+@@ -0,0 +1,343 @@
++// Scaled-mantissa forward-backward for the CPU (AVX2): the arithmetic of the GPU fast mode
++// (lolalign_cuda, include/lolcuda/fwbw_device.cuh) in place of FwBwAligner's log-space blocks.
++//
++// Same model as FwBwAligner (non-profile):
++//   ZM_ij = (ZM_{i-1,j-1} + ZE_{i-1,j-1} + ZF_{i-1,j-1} + 1) * exp(S_ij)      (S already divided by T)
++//   ZE_ij = ZM_{i,j-1} * eGo + ZE_{i,j-1} * eGe
++//   ZF_ij = ZM_{i-1,j} * eGo + ZF_{i-1,j} * eGe
++//   Z = sum ZM,  P_ij = ZM_ij * ZMb_ij / (exp(S_ij) * Z) = ZM_ij * qb_ij / Z
++// where ZMb is the recurrence on the reversed matrix and qb_ij = ZMb_ij / exp(S_ij) its
++// "predecessor + 1" term, so the posterior needs no division and no second exp.
++//
++// Numerics: every value is a float mantissa times 2^s with one integer scale s >= 0 per
++// (row, 16-column block). The local-start term 1 (= 2^-s in block units) bounds the values from
++// below, so scales never go negative. A block is renormalised (exponent arithmetic only) when its
++// values leave [2^-32, 2^32]; that test is a branch that is almost never taken, so it stays off the
++// row-to-row dependency chain. One exp per cell (computed in the forward pass and kept for the
++// backward pass), no log, no division (FwBwAligner: two exp and one log per cell and pass, one exp
++// per posterior, three divisions per cell and pass).
++//
++// Anything non-finite (exp saturation, NaN, Z = 0, P > 1 + 1e-3) is reported as flags; the caller
++// then reruns the original FwBwAligner code, which keeps its overflow semantics (maxP = 0 ->
++// LoLAlign's temperature retry).
++//
++// Written with 256-bit intrinsics through SIMDe: native on AVX2, two 128-bit halves on SSE4.1 and
++// ARM NEON builds.
++#pragma once
++
++#ifndef SIMDE_ENABLE_NATIVE_ALIASES
++#define SIMDE_ENABLE_NATIVE_ALIASES
++#endif
++#include <simde/x86/avx2.h>
++#include <simde/x86/fma.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++#include <vector>
++
++namespace lolscaled {
++
++constexpr int kB = 16;  // columns per block (two AVX2 vectors), one scale per (row, block)
++
++enum : unsigned { kFlagNonFinite = 1u, kFlagZ = 2u, kFlagP = 4u, kFlagPrecision = 8u };
++
++struct Workspace {
++    std::vector<float> pM, pE, pF;  // previous row, mantissas [Cp]
++    std::vector<int> ps;            // previous row, scale per block [nb]
++    std::vector<int> fs;            // forward ZM scale per (row, block) [R * nb]
++    std::vector<float> eS;          // exp(S) of the forward pass, reused by the backward pass [R * Cp]
++    std::vector<float> acc;         // per block partial Z (16 lanes) [nb * 16]
++    std::vector<int> accS;          // its scale [nb]
++    double zv = 0;                  // Z = zv * 2^zs
++    int zs = 0;
++};
++
++namespace detail {
++
++// Flush-to-zero / denormals-are-zero for the duration of a call (x86): values decaying below 2^-126
++// of their scale (gap chains in low-scoring regions; scales never go below 0) are negligible next to
++// the local-start term, but denormal arithmetic costs 10-27% of the time.
++struct FlushDenormals {
++#if defined(SIMDE_X86_SSE_NATIVE)
++    unsigned csr;
++    FlushDenormals() : csr(_mm_getcsr()) { _mm_setcsr(csr | 0x8040u); }
++    ~FlushDenormals() { _mm_setcsr(csr); }
++#endif
++};
++
++// exp as mmseqs' simdf32_exp (AVX2 build): same constants and operation order, |x| >= 87.3
++// saturates to inf / 0, NaN passes through
++inline __m256 exp8(__m256 x0) {
++    const __m256 L2E = _mm256_set1_ps(1.44269504088896340736f);
++    const __m256 r = _mm256_round_ps(_mm256_mul_ps(x0, L2E), SIMDE_MM_FROUND_TO_NEAREST_INT | SIMDE_MM_FROUND_NO_EXC);
++    __m256 x = _mm256_fmadd_ps(r, _mm256_set1_ps(-0.693359375f), x0);
++    x = _mm256_fmadd_ps(r, _mm256_set1_ps(2.12194440e-4f), x);
++    const __m256 x2 = _mm256_mul_ps(x, x), x4 = _mm256_mul_ps(x2, x2);
++    const __m256 p01 = _mm256_fmadd_ps(_mm256_set1_ps(1.0f / 6.0f), x, _mm256_set1_ps(1.0f / 2.0f));
++    const __m256 p23 = _mm256_fmadd_ps(_mm256_set1_ps(1.0f / 120.0f), x, _mm256_set1_ps(1.0f / 24.0f));
++    const __m256 p45 = _mm256_fmadd_ps(_mm256_set1_ps(1.0f / 5040.0f), x, _mm256_set1_ps(1.0f / 720.0f));
++    __m256 z = _mm256_fmadd_ps(p23, x2, _mm256_fmadd_ps(p45, x4, p01));
++    z = _mm256_fmadd_ps(z, x2, x);
++    const __m256 n2 = _mm256_castsi256_ps(
++        _mm256_slli_epi32(_mm256_castps_si256(_mm256_add_ps(r, _mm256_set1_ps(127.0f + 8388608.0f))), 23));
++    z = _mm256_fmadd_ps(z, n2, n2);
++    const __m256 absx = _mm256_and_ps(x0, _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF)));
++    const __m256 inrange = _mm256_cmp_ps(absx, _mm256_set1_ps(87.3f), SIMDE_CMP_LT_OS);
++    const __m256 signBit = _mm256_castsi256_ps(_mm256_srai_epi32(_mm256_castps_si256(x0), 31));
++    const __m256 isNan = _mm256_cmp_ps(x0, x0, SIMDE_CMP_UNORD_Q);
++    const __m256 sat = _mm256_blendv_ps(_mm256_set1_ps(std::numeric_limits<float>::infinity()), _mm256_setzero_ps(), signBit);
++    z = _mm256_blendv_ps(sat, z, inrange);
++    return _mm256_blendv_ps(z, x0, isNan);
++}
++
++// 2^e for integer e, 0 below 2^-126, clamped at 2^127
++inline float pow2f(int e) {
++    e = std::max(-127, std::min(e, 127));
++    const uint32_t b = (uint32_t)(e + 127) << 23;
++    float f;
++    std::memcpy(&f, &b, 4);
++    return f;
++}
++inline int fexp(float x) {
++    uint32_t b;
++    std::memcpy(&b, &x, 4);
++    return (int)((b >> 23) & 0xff) - 127;
++}
++inline float lane7(__m256 v) {
++    const __m128 h = _mm256_extractf128_ps(v, 1);
++    return _mm_cvtss_f32(_mm_permute_ps(h, 0xFF));
++}
++inline float hmax(__m256 v) {
++    __m128 m = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
++    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
++    m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
++    return _mm_cvtss_f32(m);
++}
++inline double hsum(__m256 v) {
++    alignas(32) float t[8];
++    _mm256_store_ps(t, v);
++    double s = 0;
++    for (int k = 0; k < 8; ++k) s += t[k];
++    return s;
++}
++// lanes shifted towards higher indices by one, zero shifted in
++inline __m256 shr1(__m256 v) {
++    return _mm256_blend_ps(_mm256_permutevar8x32_ps(v, _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6)), _mm256_setzero_ps(), 0x01);
++}
++inline __m256 rev(__m256 v) { return _mm256_permutevar8x32_ps(v, _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0)); }
++inline __m256 bcast7(__m256 v) { return _mm256_permutevar8x32_ps(v, _mm256_set1_epi32(7)); }
++// y_t = sum_{k<t} x_k g^{t-1-k} (exclusive decayed prefix sum within 8 lanes): two steps inside the
++// 128-bit halves (byte shifts, zeros shifted in), then the lower half's last lane into the upper
++// half (gHi = 0, 0, 0, 0, g, g^2, g^3, g^4)
++inline __m256 exclScan(__m256 x, __m256 g1, __m256 g2, __m256 gHi) {
++    __m256 z = shr1(x);
++    z = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_slli_si256(_mm256_castps_si256(z), 4)), g1, z);
++    z = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_slli_si256(_mm256_castps_si256(z), 8)), g2, z);
++    return _mm256_fmadd_ps(_mm256_permutevar8x32_ps(z, _mm256_set1_epi32(3)), gHi, z);
++}
++// lanes t with p + t < C
++inline __m256i colMask(int p, int C) {
++    return _mm256_cmpgt_epi32(_mm256_set1_epi32(C - p), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
++}
++inline __m256 load8(const float* row, int p, int C) {
++    if (p + 8 <= C) return _mm256_loadu_ps(row + p);
++    return _mm256_maskload_ps(row + p, colMask(p, C));
++}
++inline void store8(float* row, int p, int C, __m256 v) {
++    if (p + 8 <= C) _mm256_storeu_ps(row + p, v);
++    else _mm256_maskstore_ps(row + p, colMask(p, C), v);
++}
++inline __m256 maskCols(__m256 v, int p, int C) {
++    if (p + 8 <= C) return v;
++    return _mm256_and_ps(v, _mm256_castsi256_ps(colMask(p, C)));
++}
++inline void zAdd(Workspace& w, double v, int s) {
++    if (v == 0) return;
++    if (w.zv == 0) { w.zv = v; w.zs = s; return; }
++    if (s > w.zs) { w.zv = std::ldexp(w.zv, w.zs - s) + v; w.zs = s; }
++    else w.zv += std::ldexp(v, s - w.zs);
++}
++
++// One pass. Forward (!BWD): rows 0..R-1, columns 0..Cp-1; stores the ZM mantissas in fwd and their
++// scales in ws.fs, accumulates Z. Backward: the same recurrence on the reversed matrix (row R-1-i,
++// column Cp-1-j, so backward block b covers forward block nb-1-b); overwrites fwd with P.
++template <bool BWD>
++unsigned pass(float* const* S, int R, int C, float eGo, float eGe, float* const* fwd, Workspace& ws,
++              int zExp, float zInvMant, float& maxPOut) {
++    const int nb = (C + kB - 1) / kB, Cp = nb * kB;
++    std::fill(ws.pM.begin(), ws.pM.begin() + Cp, 0.0f);
++    std::fill(ws.pE.begin(), ws.pE.begin() + Cp, 0.0f);
++    std::fill(ws.pF.begin(), ws.pF.begin() + Cp, 0.0f);
++    std::fill(ws.ps.begin(), ws.ps.begin() + nb, 0);
++    if (!BWD) {
++        std::fill(ws.acc.begin(), ws.acc.begin() + (size_t)nb * kB, 0.0f);
++        std::fill(ws.accS.begin(), ws.accS.begin() + nb, 0);
++        ws.zv = 0; ws.zs = 0;
++    }
++    const float g = eGe, g2s = g * g, g4s = g2s * g2s, g8s = g4s * g4s, g16s = g8s * g8s, g7s = g4s * g2s * g;
++    const __m256 vGo = _mm256_set1_ps(eGo), vGe = _mm256_set1_ps(eGe);
++    const __m256 g1 = vGe, g2 = _mm256_set1_ps(g2s);
++    const __m256 gHi = _mm256_setr_ps(0.0f, 0.0f, 0.0f, 0.0f, g, g2s, g2s * g, g4s);
++    const __m256 vg7 = _mm256_set1_ps(g7s), vg8 = _mm256_set1_ps(g8s);
++    const __m256 powv = _mm256_setr_ps(1.0f, g, g2s, g2s * g, g4s, g4s * g, g4s * g2s, g7s);
++    const __m256 hi = _mm256_set1_ps(4294967296.0f), lo = _mm256_set1_ps(1.0f / 4294967296.0f);
++    const __m256i rot = _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6);
++    __m256 bad = _mm256_setzero_ps(), vMaxP = _mm256_setzero_ps();
++    unsigned flags = 0;
++    float* pM = ws.pM.data(); float* pE = ws.pE.data(); float* pF = ws.pF.data();
++    int* ps = ws.ps.data();
++
++    for (int il = 0; il < R; ++il) {
++        const int i = BWD ? R - 1 - il : il;
++        const float* Si = S[i];
++        float* Fi = fwd[i];
++        float* eSi = ws.eS.data() + (size_t)i * Cp;
++        int* fsi = ws.fs.data() + (size_t)i * nb;
++        float cv = 0.0f; int cs = 0;    // E entering the block (this row) and its scale
++        float nbD = 0.0f; int nbs = 0;  // D = M + E + F of the previous row left of the block
++        for (int b = 0; b < nb; ++b) {
++            const int j0 = b * kB;
++            // physical columns of the two vectors (logical lanes 0-7, 8-15)
++            const int pA = BWD ? Cp - 8 - j0 : j0, pB = BWD ? Cp - 16 - j0 : j0 + 8;
++            __m256 eA, eB;
++            if (!BWD) {  // exp once; the backward pass reads it back (padding columns hold 0)
++                eA = maskCols(exp8(load8(Si, pA, C)), pA, C);
++                eB = maskCols(exp8(load8(Si, pB, C)), pB, C);
++                _mm256_storeu_ps(eSi + pA, eA);
++                _mm256_storeu_ps(eSi + pB, eB);
++            } else {
++                eA = rev(_mm256_loadu_ps(eSi + pA));
++                eB = rev(_mm256_loadu_ps(eSi + pB));
++            }
++
++            const __m256 pMa = _mm256_loadu_ps(pM + j0), pMb = _mm256_loadu_ps(pM + j0 + 8);
++            const __m256 pFa = _mm256_loadu_ps(pF + j0), pFb = _mm256_loadu_ps(pF + j0 + 8);
++            const __m256 Da = _mm256_add_ps(_mm256_add_ps(pMa, _mm256_loadu_ps(pE + j0)), pFa);
++            const __m256 Db = _mm256_add_ps(_mm256_add_ps(pMb, _mm256_loadu_ps(pE + j0 + 8)), pFb);
++            const float dLast = lane7(Db);
++            const int sPrev = ps[b];
++            int w = std::max(sPrev, nbs);
++            const float fL = detail::pow2f(sPrev - w), fN = detail::pow2f(nbs - w);
++            const __m256 one = _mm256_set1_ps(detail::pow2f(-w)), vfL = _mm256_set1_ps(fL);
++            // predecessor + 1: D shifted right by one column (lane 0: left neighbour)
++            const __m256 rA = _mm256_permutevar8x32_ps(_mm256_mul_ps(Da, vfL), rot);
++            const __m256 rB = _mm256_permutevar8x32_ps(_mm256_mul_ps(Db, vfL), rot);
++            const __m256 qA = _mm256_add_ps(_mm256_blend_ps(rA, _mm256_set1_ps(nbD * fN), 0x01), one);
++            const __m256 qB = _mm256_add_ps(_mm256_blend_ps(rB, rA, 0x01), one);
++            __m256 Ma = _mm256_mul_ps(qA, eA), Mb = _mm256_mul_ps(qB, eB);
++            __m256 Fa = _mm256_mul_ps(_mm256_fmadd_ps(pMa, vGo, _mm256_mul_ps(pFa, vGe)), vfL);
++            __m256 Fb = _mm256_mul_ps(_mm256_fmadd_ps(pMb, vGo, _mm256_mul_ps(pFb, vGe)), vfL);
++            const int wq = w;
++            if (cv != 0.0f && cs > w) {  // carry on a larger scale: lift the block to it
++                const __m256 f = _mm256_set1_ps(detail::pow2f(w - cs));
++                Ma = _mm256_mul_ps(Ma, f); Mb = _mm256_mul_ps(Mb, f);
++                Fa = _mm256_mul_ps(Fa, f); Fb = _mm256_mul_ps(Fb, f);
++                w = cs;
++            }
++            const float c = (cv == 0.0f) ? 0.0f : cv * detail::pow2f(cs - w);
++            // E along the row: decayed prefix sums of M * eGo, plus the carry
++            const __m256 xA = _mm256_mul_ps(Ma, vGo), xB = _mm256_mul_ps(Mb, vGo);
++            const __m256 yA = exclScan(xA, g1, g2, gHi), yB = exclScan(xB, g1, g2, gHi);
++            // carries as broadcast vectors: E into lane 8 and out of the block, without the carry c
++            const __m256 tA = _mm256_fmadd_ps(bcast7(yA), g1, bcast7(xA));
++            const __m256 tOut = _mm256_fmadd_ps(_mm256_fmadd_ps(tA, vg7, bcast7(yB)), g1, bcast7(xB));
++            const __m256 vc = _mm256_set1_ps(c);
++            const __m256 Ea = _mm256_fmadd_ps(vc, powv, yA);
++            const __m256 Eb = _mm256_fmadd_ps(_mm256_fmadd_ps(vc, vg8, tA), powv, yB);
++            const float cOut = _mm256_cvtss_f32(tOut) + c * g16s;
++            nbD = dLast; nbs = sPrev;
++
++            if (BWD) {  // posterior P = fwdM * qb / Z
++                const int k = fsi[nb - 1 - b] + wq - zExp;
++                const __m256 fct = _mm256_set1_ps(detail::pow2f(k / 2) * detail::pow2f(k - k / 2) * zInvMant);
++                const __m256 fA = rev(load8(Fi, pA, C)), fB = rev(load8(Fi, pB, C));
++                const __m256 PA = _mm256_mul_ps(_mm256_mul_ps(fA, qA), fct);
++                const __m256 PB = _mm256_mul_ps(_mm256_mul_ps(fB, qB), fct);
++                store8(Fi, pA, C, rev(PA));
++                store8(Fi, pB, C, rev(PB));
++                vMaxP = _mm256_max_ps(vMaxP, _mm256_max_ps(PA, PB));
++                bad = _mm256_or_ps(bad, _mm256_or_ps(_mm256_cmp_ps(PA, PA, SIMDE_CMP_UNORD_Q), _mm256_cmp_ps(PB, PB, SIMDE_CMP_UNORD_Q)));
++            }
++
++            // lazy renormalisation: only when some value leaves [2^-32, 2^32]
++            const __m256 DA = _mm256_add_ps(_mm256_add_ps(Ma, Ea), Fa), DB = _mm256_add_ps(_mm256_add_ps(Mb, Eb), Fb);
++            const __m256 mx = _mm256_max_ps(DA, DB);
++            bad = _mm256_or_ps(bad, _mm256_or_ps(_mm256_cmp_ps(DA, DA, SIMDE_CMP_UNORD_Q), _mm256_cmp_ps(DB, DB, SIMDE_CMP_UNORD_Q)));
++            int sn = w;
++            if (_mm256_movemask_ps(_mm256_cmp_ps(mx, hi, SIMDE_CMP_GT_OQ)) != 0 ||
++                (w > 0 && _mm256_movemask_ps(_mm256_cmp_ps(mx, lo, SIMDE_CMP_LT_OQ)) == 0xff)) {
++                const float m = hmax(mx);
++                if (!(m < 1.0e38f)) flags |= kFlagNonFinite;
++                else sn = (m > 0.0f) ? std::max(0, w + detail::fexp(m)) : 0;
++                if (sn != w) {
++                    const __m256 f = _mm256_set1_ps(detail::pow2f(w - sn));
++                    Ma = _mm256_mul_ps(Ma, f); Mb = _mm256_mul_ps(Mb, f);
++                    _mm256_storeu_ps(pE + j0, _mm256_mul_ps(Ea, f)); _mm256_storeu_ps(pE + j0 + 8, _mm256_mul_ps(Eb, f));
++                    Fa = _mm256_mul_ps(Fa, f); Fb = _mm256_mul_ps(Fb, f);
++                } else {
++                    _mm256_storeu_ps(pE + j0, Ea); _mm256_storeu_ps(pE + j0 + 8, Eb);
++                }
++            } else {
++                _mm256_storeu_ps(pE + j0, Ea); _mm256_storeu_ps(pE + j0 + 8, Eb);
++            }
++            _mm256_storeu_ps(pM + j0, Ma); _mm256_storeu_ps(pM + j0 + 8, Mb);
++            _mm256_storeu_ps(pF + j0, Fa); _mm256_storeu_ps(pF + j0 + 8, Fb);
++            ps[b] = sn;
++            cv = cOut; cs = (cOut == 0.0f) ? 0 : w;
++
++            if (!BWD) {
++                store8(Fi, pA, C, Ma);
++                store8(Fi, pB, C, Mb);
++                fsi[b] = sn;
++                float* acc = ws.acc.data() + (size_t)b * kB;
++                if (sn != ws.accS[b]) {
++                    zAdd(ws, hsum(_mm256_loadu_ps(acc)), ws.accS[b]);
++                    _mm256_storeu_ps(acc, _mm256_setzero_ps());
++                    ws.accS[b] = sn;
++                }
++                _mm256_storeu_ps(acc, _mm256_add_ps(_mm256_loadu_ps(acc), _mm256_add_ps(Ma, Mb)));
++            }
++        }
++    }
++    if (_mm256_movemask_ps(bad) != 0) flags |= kFlagNonFinite;
++    if (!BWD) {
++        for (int b = 0; b < nb; ++b) zAdd(ws, hsum(_mm256_loadu_ps(ws.acc.data() + (size_t)b * kB)), ws.accS[b]);
++        if (!(ws.zv > 0) || !std::isfinite(ws.zv)) flags |= kFlagZ;
++    } else {
++        maxPOut = hmax(vMaxP);
++        if (!(maxPOut <= 1.0f + 1e-3f)) flags |= kFlagP;
++    }
++    return flags;
++}
++
++}  // namespace detail
++
++// Row blocks of 16 columns (any size).
++inline unsigned fwbwRows(float* const* S, int R, int C, float eGo, float eGe, float* const* P, float& maxP,
++                         Workspace& ws) {
++    detail::FlushDenormals ftz;
++    const int nb = (C + kB - 1) / kB, Cp = nb * kB;
++    if (ws.pM.size() < (size_t)Cp) { ws.pM.resize(Cp); ws.pE.resize(Cp); ws.pF.resize(Cp); }
++    if (ws.ps.size() < (size_t)nb) { ws.ps.resize(nb); ws.accS.resize(nb); ws.acc.resize((size_t)nb * kB); }
++    if (ws.fs.size() < (size_t)R * nb) ws.fs.resize((size_t)R * nb);
++    if (ws.eS.size() < (size_t)R * Cp) ws.eS.resize((size_t)R * Cp);
++    float unused = 0.0f;
++    unsigned fl = detail::pass<false>(S, R, C, eGo, eGe, P, ws, 0, 1.0f, unused);
++    if (fl) return fl;
++    int e = 0;
++    const double m = std::frexp(ws.zv, &e);  // Z = m * 2^(zs + e), m in [0.5, 1)
++    return detail::pass<true>(S, R, C, eGo, eGe, P, ws, ws.zs + e, (float)(1.0 / m), maxP);
++}
++
++// S: R row pointers of C scores already divided by T (FwBwAligner::scoreForward); P: R row
++// pointers (>= C floats each), receives the posteriors. Returns 0 on success, else flags (P and
++// maxP are then invalid).
++inline unsigned fwbw(float* const* S, int R, int C, float eGo, float eGe, float* const* P, float& maxP,
++                     Workspace& ws) {
++    return fwbwRows(S, R, C, eGo, eGe, P, maxP, ws);
++}
++
++}  // namespace lolscaled
+--- a/src/commons/LocalParameters.cpp
++++ b/src/commons/LocalParameters.cpp
+@@ -45,7 +45,12 @@
+         PARAM_MIN_ALIGNED_CHAINS(PARAM_MIN_ALIGNED_CHAINS_ID, "--min-aligned-chains", "Minimum threshold of aligned chains","save alignments with at least n chain aligned between query and target" ,typeid(int), (void *) &minAlignedChains, "^[0-9]{1}[0-9]*$"),
+         PARAM_MULTIDOMAIN(PARAM_MULTIDOMAIN_ID, "--lolalign-multidomain", "MultiDomain Mode", "MultiDomain Mode LoLalign", typeid(int), (void *) &multiDomain, "^[0-1]{1}$"),
+         PARAM_CANDIDATE_SEEDS(PARAM_CANDIDATE_SEEDS_ID, "--candidate-seeds", "Candidate seeds", "Number of candidate seeds to consider for expansion", typeid(int), (void *) &candidateSeeds, "^([1-9][0-9]?|100)$"),
+-        PARAM_REFINE_SEEDS(PARAM_REFINE_SEEDS_ID, "--refine-seeds", "Refine seeds", "Whether to refine seeds by re-aligning top candidate seeds and picking the best one for expansion", typeid(int), (void *) &refineSeeds, "^([1-9][0-9]?|100)$")
++        PARAM_REFINE_SEEDS(PARAM_REFINE_SEEDS_ID, "--refine-seeds", "Refine seeds", "Whether to refine seeds by re-aligning top candidate seeds and picking the best one for expansion", typeid(int), (void *) &refineSeeds, "^([1-9][0-9]?|100)$"),
++        PARAM_LOLALIGN_FWBW_SCALED(PARAM_LOLALIGN_FWBW_SCALED_ID, "--lolalign-fwbw-scaled", "LoLalign scaled FwBw", "Forward-backward arithmetic of LoLalign: 0: log-space blocks, 1: scaled mantissas with power-of-two exponents (faster, more accurate)", typeid(int), (void *) &lolalignFwbwScaled, "^[0-1]{1}$"),
++        PARAM_LOLALIGN_GPU(PARAM_LOLALIGN_GPU_ID, "--lolalign-gpu", "LoLalign on GPU", "Run LoLalign on the GPU (needs a build with -DLOLALIGN_GPU_DIR): 0: CPU, 1: GPU exact (as the CPU), 2: GPU fast, 3: GPU turbo", typeid(int), (void *) &lolalignGpu, "^[0-3]{1}$"),
++        PARAM_LOLALIGN_PRE_SCORE(PARAM_LOLALIGN_PRE_SCORE_ID, "--lolalign-pre-score", "LoLalign pre-score", "GPU fast/turbo: skip the refinement of pairs whose best seed has a LoL score below this (e.g. 133; 0: off)", typeid(float), (void *) &lolalignPreScore, "^[0-9]*(\\.[0-9]+)?$"),
++        PARAM_LOLALIGN_GRADED(PARAM_LOLALIGN_GRADED_ID, "--lolalign-graded", "LoLalign graded refinement", "GPU fast/turbo: pairs whose best seed has a LoL score below this refine only that seed (e.g. 200-250; 0: off)", typeid(float), (void *) &lolalignGraded, "^[0-9]*(\\.[0-9]+)?$"),
++        PARAM_LOLALIGN_FAST_LOL(PARAM_LOLALIGN_FAST_LOL_ID, "--lolalign-fast-lol", "LoLalign fast LoL update", "LoL update with the network rewritten as one kink per sequence separation (same function, different float rounding): 0: off, 1: on", typeid(int), (void *) &lolalignFastLol, "^[0-1]{1}$")
+         {
+     PARAM_ALIGNMENT_MODE.description = "How to compute the alignment:\n0: automatic\n1: only score and end_pos\n2: also start_pos and cov\n3: also seq.id";
+     PARAM_ALIGNMENT_MODE.regex = "^[0-3]{1}$";
+@@ -136,6 +141,11 @@
+     lolalign.push_back(&PARAM_MULTIDOMAIN);
+     lolalign.push_back(&PARAM_CANDIDATE_SEEDS);
+     lolalign.push_back(&PARAM_REFINE_SEEDS);
++    lolalign.push_back(&PARAM_LOLALIGN_FWBW_SCALED);
++    lolalign.push_back(&PARAM_LOLALIGN_GPU);
++    lolalign.push_back(&PARAM_LOLALIGN_PRE_SCORE);
++    lolalign.push_back(&PARAM_LOLALIGN_GRADED);
++    lolalign.push_back(&PARAM_LOLALIGN_FAST_LOL);
+     lolalign.push_back(&PARAM_MIN_SEQ_ID);
+     lolalign.push_back(&PARAM_PRELOAD_MODE);
+     lolalign.push_back(&PARAM_MAX_REJECTED);
+@@ -368,6 +378,11 @@
+     // LoLalign
+     multiDomain = 1;
+     candidateSeeds = 10;
++    lolalignFwbwScaled = 0;
++    lolalignGpu = 0;
++    lolalignPreScore = 0.0f;
++    lolalignGraded = 0.0f;
++    lolalignFastLol = 0;
+     refineSeeds = 3;
+ 
+     citations.emplace(CITATION_FOLDSEEK, "van Kempen, M., Kim, S.S., Tumescheit, C., Mirdita, M., Lee, J., Gilchrist, C.L.M., Söding, J., and Steinegger, M. Fast and accurate protein structure search with Foldseek. Nature Biotechnology, doi:10.1038/s41587-023-01773-0 (2023)");
+--- a/src/commons/LocalParameters.h
++++ b/src/commons/LocalParameters.h
+@@ -174,6 +174,11 @@
+     PARAMETER(PARAM_MULTIDOMAIN)
+     PARAMETER(PARAM_CANDIDATE_SEEDS)
+     PARAMETER(PARAM_REFINE_SEEDS)
++    PARAMETER(PARAM_LOLALIGN_FWBW_SCALED)
++    PARAMETER(PARAM_LOLALIGN_GPU)
++    PARAMETER(PARAM_LOLALIGN_PRE_SCORE)
++    PARAMETER(PARAM_LOLALIGN_GRADED)
++    PARAMETER(PARAM_LOLALIGN_FAST_LOL)
+ 
+     float tmScoreThr;
+     int tmScoreThrMode;
+@@ -211,6 +216,11 @@
+     int minAlignedChains;
+     int multiDomain;
+     int candidateSeeds;
++    int lolalignFwbwScaled;
++    int lolalignGpu;
++    float lolalignPreScore;
++    float lolalignGraded;
++    int lolalignFastLol;
+     int refineSeeds;
+ 
+     static std::vector<int> getOutputFormat(
+--- a/src/strucclustutils/LoLAlign.h
++++ b/src/strucclustutils/LoLAlign.h
+@@ -43,6 +43,10 @@
+     Matcher::result_t align(unsigned int dbKey, float* targetX, float* targetY, float* targetZ,
+                             Sequence& tSeqAA, Sequence& tSeq3Di, int targetLen, SubstitutionMatrix& subMatAA, FwBwAligner* fwbwaln, int multiDomain);
+     float maxSubArray(float* nums, int numsSize);
++    const float (*get3DiMatrix() const)[20] { return scoringMatrix3Di; }
++    // LoL update of lolMatrix with the network rewritten as one kink per sequence separation (same
++    // function, different float rounding; --lolalign-fast-lol)
++    bool fastLol = false;
+ 
+     void alignStartAnchors(int* anchorQuery, int* anchorTarget, int maxQuery, int maxTarget, int targetLen, int* anchorLength, float** fwbwP, float** lolScoreMatrix);
+     void indexSort(float* nums, int* index, int numsSize);
+@@ -65,6 +69,7 @@
+     
+ 
+     void lolScore(float* dDist, float dSeq, float* score, int length, int start, float** hiddenLayer);
++    void lolRowPiecewise(float dq, float dSeq, const float* dt, float* score, int start, int end);
+     void computeDiScore(
+         unsigned char* targetNumAA,
+         unsigned char* targetNum3Di,
+--- a/src/strucclustutils/LoLAlign.cpp
++++ b/src/strucclustutils/LoLAlign.cpp
+@@ -857,6 +857,10 @@
+                 minLolMatrixIndex = std::min(minLolMatrixIndex, j);
+                 maxLolMatrixIndex = std::max(maxLolMatrixIndex, j + 1);
+                 seqDist = std::copysign(1.0f, (anchorQ - j)) * std::log(1 + std::abs((float)(anchorQ - j)));
++                if (fastLol) {
++                    lolRowPiecewise(dq, seqDist, distancekl[anchorT], lolScoreMatrix[j], gap1Start, gap1End);
++                    continue;
++                }
+                 for (int l = gap1Start; l < gap1End; l++) {
+                     dDist[l - gap1Start] = std::abs(dq - distancekl[anchorT][l]);
+                 }
+@@ -868,6 +872,35 @@
+ }
+ 
+ 
++// The LoL network for x = |dq - dt| >= 0 and a sequence separation encoded as y != 0: hidden unit 0 is
++// always active, unit 1 always active for y > 0 and unit 2 for y < 0 (the biases dominate the y terms
++// for any |y| <= log(1 + 10^6)). Per row (fixed y) the network is therefore one kink in x:
++//   f(x) = A + B x + w max(0, d x + c),
++// with A, c depending on y and B, w, d on its sign only. Same function as lolScore, fused with the
++// distance difference; fewer operations, different float rounding.
++void LoLAlign::lolRowPiecewise(float dq, float dSeq, const float* dt, float* score, int start, int end)
++{
++    const int lin = dSeq > 0.0f ? 1 : 2;   // second always-active unit
++    const int kink = dSeq > 0.0f ? 2 : 1;  // unit with the kink
++    const float A = b2 + w2[0] * (b1[0] + w1[0][0] * dSeq) + w2[lin] * (b1[lin] + w1[0][lin] * dSeq);
++    const float B = w2[0] * w1[1][0] + w2[lin] * w1[1][lin];
++    const float w = w2[kink], d = w1[1][kink], c = b1[kink] + w1[0][kink] * dSeq;
++    const simd_float vA = simdf32_set(A), vB = simdf32_set(B), vw = simdf32_set(w), vd = simdf32_set(d);
++    const simd_float vc = simdf32_set(c), vdq = simdf32_set(dq), zero = simdf32_setzero();
++    int l = start;
++    for (; l <= end - VECSIZE_FLOAT; l += VECSIZE_FLOAT) {
++        const simd_float x = simdf32_abs(simdf32_sub(vdq, simdf32_loadu(&dt[l])));
++        const simd_float k = simdf32_max(simdf32_fmadd(vd, x, vc), zero);
++        simd_float f = simdf32_fmadd(vB, x, vA);
++        f = simdf32_fmadd(vw, k, f);
++        simdf32_storeu(&score[l], simdf32_add(simdf32_loadu(&score[l]), f));
++    }
++    for (; l < end; ++l) {
++        const float x = std::abs(dq - dt[l]);
++        score[l] += A + B * x + w * std::max(0.0f, d * x + c);
++    }
++}
++
+ void LoLAlign::lolScore(float* dDist, float dSeq, float* score, int length, int start, float** hiddenLayer)
+ {
+     simd_float zero = simdf32_setzero();
+@@ -887,10 +920,6 @@
+         hl1 = simdf32_max(hl1, zero);
+         hl2 = simdf32_max(hl2, zero);
+ 
+-        simdf32_storeu(&hiddenLayer[i][0], hl0);
+-        simdf32_storeu(&hiddenLayer[i][1], hl1);
+-        simdf32_storeu(&hiddenLayer[i][2], hl2);
+-
+         simd_float scoreVec = simdf32_loadu(&score[i + start]);
+         scoreVec = simdf32_fmadd(hl0, simdf32_set(w2[0]), scoreVec);
+         scoreVec = simdf32_fmadd(hl1, simdf32_set(w2[1]), scoreVec);
+--- a/src/strucclustutils/tmalign.cpp
++++ b/src/strucclustutils/tmalign.cpp
+@@ -16,6 +16,11 @@
+ #include <omp.h>
+ #endif
+ 
++#ifdef HAVE_LOLALIGN_GPU
++#include "lolcuda/lolalign_gpu.h"
++#include <chrono>
++#endif
++
+ bool compareHitsByScore(const Matcher::result_t &first, const Matcher::result_t &second) {
+     if (first.eval != second.eval) {
+         return first.eval > second.eval;
+@@ -29,6 +34,377 @@
+     return first.dbKey < second.dbKey;
+ }
+ 
++#ifdef HAVE_LOLALIGN_GPU
++// Start-anchor length the CPU loop below sets before LoLAlign::align
++static int lolStartAnchorLength(int queryLen, int targetLen) {
++    int sal = queryLen <= 15 ? 1 : 3;
++    if (targetLen <= 15) {
++        sal = targetLen < 4 ? 0 : 1;
++    }
++    return sal;
++}
++
++// LoLalign of all prefilter hits on the GPU (lolalign_cuda, --lolalign-gpu 1-3). The structures of all
++// queries with hits and all targets that occur are encoded as in the CPU path and uploaded once; the
++// pairs are aligned in chunks of whole queries. Result entries, filters and order as in the CPU loop.
++static void runLoLAlignGpu(LocalParameters &par, DBReader<unsigned int> &resultReader,
++                           IndexReader &qdbr, IndexReader &tdbr, IndexReader &qcadbr, IndexReader &tcadbr,
++                           IndexReader &qdbr3Di, IndexReader &tdbr3Di,
++                           SubstitutionMatrix &subMatAA, SubstitutionMatrix &subMat3Di,
++                           DBWriter &dbw, bool sameDB, Debug::Progress &progress) {
++    using namespace lolcuda;
++    const size_t nResults = resultReader.getSize();
++    const auto tEnc0 = std::chrono::steady_clock::now();
++    // Structures are encoded as in the CPU path (Sequence numeric alphabets, Coordinate16), in parallel
++    // (one Sequence / Coordinate16 per thread), and appended to `out` in the order of `ids`.
++    auto encodeSet = [&](IndexReader &seqR, IndexReader &caR, IndexReader &ssR, const std::vector<unsigned int> &ids,
++                         LolStructures &out) {
++        struct Enc {
++            std::vector<float> xyz;
++            std::vector<unsigned char> aa, ss;
++            std::vector<char> seq;
++            int len;
++        };
++        std::vector<Enc> enc(ids.size());
++#pragma omp parallel
++        {
++            unsigned int thread_idx = 0;
++#ifdef OPENMP
++            thread_idx = static_cast<unsigned int>(omp_get_thread_num());
++#endif
++            Sequence seqAA(par.maxSeqLen, Parameters::DBTYPE_AMINO_ACIDS, (const BaseMatrix *) &subMatAA, 0, false, par.compBiasCorrection);
++            Sequence seq3Di(par.maxSeqLen, Parameters::DBTYPE_AMINO_ACIDS, (const BaseMatrix *) &subMat3Di, 0, false, par.compBiasCorrection);
++            Coordinate16 coords;
++#pragma omp for schedule(dynamic, 64)
++            for (size_t k = 0; k < ids.size(); k++) {
++                const unsigned int id = ids[k];
++                char *seq = seqR.sequenceReader->getData(id, thread_idx);
++                const int len = static_cast<int>(seqR.sequenceReader->getSeqLen(id));
++                const unsigned int key = seqR.sequenceReader->getDbKey(id);
++                seqAA.mapSequence(id, key, seq, len);
++                seq3Di.mapSequence(id, key, ssR.sequenceReader->getData(id, thread_idx), len);
++                float *xyz = coords.read(caR.sequenceReader->getData(id, thread_idx), len, caR.sequenceReader->getEntryLen(id));
++                Enc &e = enc[k];
++                e.xyz.assign(xyz, xyz + 3 * len);
++                e.aa.assign(seqAA.numSequence, seqAA.numSequence + len);
++                e.ss.assign(seq3Di.numSequence, seq3Di.numSequence + len);
++                e.seq.assign(seq, seq + len);
++                e.len = len;
++            }
++        }
++        for (const Enc &e : enc) {
++            out.add(e.xyz.data(), e.xyz.data() + e.len, e.xyz.data() + 2 * e.len, e.aa.data(), e.ss.data(), e.seq.data(), e.len);
++        }
++    };
++    // all queries with hits and all targets that occur, in order of first occurrence
++    std::vector<int> qIdx(qdbr.sequenceReader->getSize(), -1);
++    std::vector<int> tIdx(tdbr.sequenceReader->getSize(), -1);
++    std::vector<unsigned int> qIds, tIds;
++    size_t residues = 0;
++    size_t maxQueryBytes = 0;  // largest structure set of one query with its hits (a chunk's overshoot)
++    int maxLen = 0;
++    for (size_t id = 0; id < nResults; id++) {
++        char *data = resultReader.getData(id, 0);
++        if (*data == '\0') {
++            continue;
++        }
++        const unsigned int queryId = qdbr.sequenceReader->getId(resultReader.getDbKey(id));
++        size_t queryBytes = 14 * qdbr.sequenceReader->getSeqLen(queryId) + 20;
++        if (qIdx[queryId] < 0) {
++            qIdx[queryId] = static_cast<int>(qIds.size());
++            qIds.push_back(queryId);
++            const int len = static_cast<int>(qdbr.sequenceReader->getSeqLen(queryId));
++            residues += len;
++            maxLen = std::max(maxLen, len);
++        }
++        while (*data != '\0') {
++            char dbKeyBuffer[256];
++            Util::parseKey(data, dbKeyBuffer);
++            const unsigned int targetId = tdbr.sequenceReader->getId(static_cast<unsigned int>(strtoul(dbKeyBuffer, NULL, 10)));
++            queryBytes += 14 * tdbr.sequenceReader->getSeqLen(targetId) + 12;
++            if (tIdx[targetId] < 0) {
++                tIdx[targetId] = static_cast<int>(tIds.size());
++                tIds.push_back(targetId);
++                const int len = static_cast<int>(tdbr.sequenceReader->getSeqLen(targetId));
++                residues += len;
++                maxLen = std::max(maxLen, len);
++            }
++            data = Util::skipLine(data);
++        }
++        maxQueryBytes = std::max(maxQueryBytes, queryBytes);
++    }
++    // All structures are uploaded once if they take at most 25% of the free device memory; otherwise every
++    // chunk uploads its own (AFDB-sized searches; LOLGPU_CHUNK_STRUCT=1 forces it, 0 disables it).
++    const size_t freeDev = deviceFreeBytes();
++    const size_t setBytes = 14 * residues + 20 * (qIds.size() + tIds.size());
++    bool perChunk = static_cast<double>(setBytes) > 0.25 * static_cast<double>(freeDev);
++    if (const char *e = getenv("LOLGPU_CHUNK_STRUCT")) {
++        perChunk = atoi(e) != 0;
++    }
++    // per-chunk mode: a chunk also ends when its structures exceed this
++    const size_t chunkSetBytes = std::min<size_t>(static_cast<size_t>(1536) << 20, freeDev / 10);
++    LolStructures qs, ts;
++    if (perChunk == false) {
++        encodeSet(qdbr, qcadbr, qdbr3Di, qIds, qs);
++        encodeSet(tdbr, tcadbr, tdbr3Di, tIds, ts);
++    }
++    double tEncode = std::chrono::duration<double>(std::chrono::steady_clock::now() - tEnc0).count();
++    LolTables tables;
++    for (int a = 0; a < 21; a++) {
++        for (int b = 0; b < 21; b++) {
++            tables.subAA[a][b] = (a < subMatAA.alphabetSize && b < subMatAA.alphabetSize) ? subMatAA.subMatrix[a][b] : 0;
++            tables.m3di[a][b] = 0.0f;
++        }
++    }
++    {
++        LoLAlign tmp(4, false, 1, 1);
++        const float (*m3)[20] = tmp.get3DiMatrix();
++        for (int a = 0; a < 20; a++) {
++            for (int b = 0; b < 20; b++) {
++                tables.m3di[a][b] = m3[a][b];
++            }
++        }
++    }
++    makeTables(tables, 2 * maxLen + 16);
++    LolGpuParams gp;
++    gp.multiDomain = par.multiDomain;
++    gp.candidateSeeds = par.candidateSeeds;
++    gp.refineSeeds = par.refineSeeds;
++    if (par.lolalignGpu >= 2) {
++        gp.fwbwMode = LolGpuParams::FwBwMode::Fast;
++        gp.turbo = (par.lolalignGpu == 3);
++        if (par.lolalignPreScore > 0.0f) {
++            gp.preScoreMin = par.lolalignPreScore;
++        }
++        if (par.lolalignGraded > 0.0f) {
++            gp.gradedMin = par.lolalignGraded;
++        }
++    }
++    if (perChunk) {
++        gp.batchSetBytes = chunkSetBytes + maxQueryBytes;  // pool reserve for the largest chunk
++    }
++    Debug(Debug::INFO) << "LoLalign on the GPU (" << (par.lolalignGpu == 1 ? "exact" : par.lolalignGpu == 2 ? "fast" : "turbo")
++                       << "): " << qIds.size() << " queries, " << tIds.size() << " targets, structures "
++                       << setBytes / 1e9 << " GB, " << (perChunk ? "uploaded per chunk" : "uploaded once") << "\n";
++    LolAlignGpu gpu(tables, gp);
++    if (perChunk == false) {
++        gpu.setStructures(qs, ts);
++    }
++
++    struct QueryEntry {
++        unsigned int queryKey;
++        unsigned int queryId;
++        int queryLen;
++        size_t begin, end;  // range in keys
++    };
++    // a chunk of whole queries (~chunkPairs GPU pairs)
++    struct Chunk {
++        std::vector<QueryEntry> entries;
++        std::vector<unsigned int> keys;
++        std::vector<long long> pairOf;  // per key: index into pairs, -1 for an identity hit
++        std::vector<LolGpuPair> pairs;  // indices into qs / ts, or into cq / ct (per-chunk mode)
++        LolStructures cq, ct;           // per-chunk mode: this chunk's structures
++        std::vector<unsigned int> cqIds, ctIds;
++    };
++    std::vector<int> qLoc(perChunk ? qdbr.sequenceReader->getSize() : 0, -1);  // per-chunk index (-1: not yet)
++    std::vector<int> tLoc(perChunk ? tdbr.sequenceReader->getSize() : 0, -1);
++    const size_t chunkPairs = 1000000;
++    size_t id = 0;
++    auto nextChunk = [&](Chunk &ch) {
++        ch.entries.clear();
++        ch.keys.clear();
++        ch.pairOf.clear();
++        ch.pairs.clear();
++        ch.cq = LolStructures();
++        ch.ct = LolStructures();
++        ch.cqIds.clear();
++        ch.ctIds.clear();
++        size_t chBytes = 0;
++        while (id < nResults && ch.pairs.size() < chunkPairs && chBytes < chunkSetBytes) {
++            QueryEntry e;
++            e.queryKey = resultReader.getDbKey(id);
++            e.queryId = qdbr.sequenceReader->getId(e.queryKey);
++            e.queryLen = static_cast<int>(qdbr.sequenceReader->getSeqLen(e.queryId));
++            e.begin = ch.keys.size();
++            char *data = resultReader.getData(id, 0);
++            int qi = 0;
++            if (perChunk && *data != '\0') {
++                if (qLoc[e.queryId] < 0) {
++                    qLoc[e.queryId] = static_cast<int>(ch.cqIds.size());
++                    ch.cqIds.push_back(e.queryId);
++                    chBytes += 14 * static_cast<size_t>(e.queryLen) + 20;
++                }
++                qi = qLoc[e.queryId];
++            } else if (*data != '\0') {
++                qi = qIdx[e.queryId];
++            }
++            while (*data != '\0') {
++                char dbKeyBuffer[256];
++                Util::parseKey(data, dbKeyBuffer);
++                const unsigned int dbKey = static_cast<unsigned int>(strtoul(dbKeyBuffer, NULL, 10));
++                const unsigned int targetId = tdbr.sequenceReader->getId(dbKey);
++                ch.keys.push_back(dbKey);
++                if (e.queryId == targetId && (par.includeIdentity || sameDB)) {
++                    ch.pairOf.push_back(-1);
++                } else {
++                    int t;
++                    if (perChunk) {
++                        if (tLoc[targetId] < 0) {
++                            tLoc[targetId] = static_cast<int>(ch.ctIds.size());
++                            ch.ctIds.push_back(targetId);
++                            chBytes += 14 * static_cast<size_t>(tdbr.sequenceReader->getSeqLen(targetId)) + 12;
++                        }
++                        t = tLoc[targetId];
++                    } else {
++                        t = tIdx[targetId];
++                    }
++                    const int targetLen = static_cast<int>(tdbr.sequenceReader->getSeqLen(targetId));
++                    ch.pairOf.push_back(static_cast<long long>(ch.pairs.size()));
++                    ch.pairs.push_back(LolGpuPair{qi, t, lolStartAnchorLength(e.queryLen, targetLen)});
++                }
++                data = Util::skipLine(data);
++            }
++            e.end = ch.keys.size();
++            ch.entries.push_back(e);
++            id++;
++        }
++        if (perChunk) {  // encode this chunk's structures, reset the index maps for the next chunk
++            const auto te = std::chrono::steady_clock::now();
++            encodeSet(qdbr, qcadbr, qdbr3Di, ch.cqIds, ch.cq);
++            encodeSet(tdbr, tcadbr, tdbr3Di, ch.ctIds, ch.ct);
++            for (unsigned int q : ch.cqIds) qLoc[q] = -1;
++            for (unsigned int t : ch.ctIds) tLoc[t] = -1;
++            tEncode += std::chrono::duration<double>(std::chrono::steady_clock::now() - te).count();
++        }
++        return !ch.entries.empty();
++    };
++    std::vector<Matcher::result_t> results;
++    std::vector<Matcher::result_t> finalHits;
++    std::string resultBuffer;
++    char buffer[32768];
++    auto writeChunk = [&](const Chunk &ch, const std::vector<LolGpuRaw> &raw) {
++        results.resize(ch.keys.size());
++#pragma omp parallel for schedule(dynamic, 16)
++        for (size_t qe = 0; qe < ch.entries.size(); qe++) {
++            const QueryEntry &e = ch.entries[qe];
++            for (size_t k = e.begin; k < e.end; k++) {
++                if (ch.pairOf[k] < 0) {
++                    std::string backtrace = SSTR(e.queryLen);
++                    backtrace.append(1, 'M');
++                    results[k] = Matcher::result_t(ch.keys[k], 100, 1.0, 1.0, 1.0, 1.0, e.queryLen, 0, e.queryLen - 1,
++                                                   e.queryLen, 0, e.queryLen - 1, e.queryLen, backtrace);
++                    continue;
++                }
++                const LolGpuPair &pr = ch.pairs[ch.pairOf[k]];
++                const LolStructures &sq = perChunk ? ch.cq : qs;
++                const LolStructures &st = perChunk ? ch.ct : ts;
++                const int Q = sq.length[pr.q], T = st.length[pr.t];
++                const LolRecord r = finalizeRecord(raw[ch.pairOf[k]], &sq.aaChar[sq.offset[pr.q]], Q,
++                                                   &st.aaChar[st.offset[pr.t]], T, par.multiDomain);
++                results[k] = Matcher::result_t(ch.keys[k], r.score, r.qcov, r.dbcov, r.seqId, r.eval, r.alnLength,
++                                               r.qStart, r.qEnd, r.qLen, r.dbStart, r.dbEnd, r.dbLen, r.backtrace);
++            }
++        }
++        for (size_t qe = 0; qe < ch.entries.size(); qe++) {
++            progress.updateProgress();
++            const QueryEntry &e = ch.entries[qe];
++            finalHits.clear();
++            int passedNum = 0;
++            int rejected = 0;
++            for (size_t k = e.begin; k < e.end; k++) {
++                if (passedNum >= par.maxAccept || rejected >= par.maxRejected) {
++                    break;
++                }
++                const Matcher::result_t &r = results[k];
++                bool hasCov = Util::hasCoverage(par.covThr, par.covMode, r.qcov, r.dbcov);
++                bool hasSeqId = (r.seqId >= (par.seqIdThr - std::numeric_limits<float>::epsilon()));
++                if (hasCov && hasSeqId) {
++                    finalHits.push_back(r);
++                    passedNum++;
++                    rejected = 0;
++                } else {
++                    rejected++;
++                }
++            }
++            SORT_SERIAL(finalHits.begin(), finalHits.end(), compareHitsByScore);
++            resultBuffer.clear();
++            for (size_t i = 0; i < finalHits.size(); i++) {
++                size_t len = Matcher::resultToBuffer(buffer, finalHits[i], par.addBacktrace, false);
++                resultBuffer.append(buffer, len);
++            }
++            dbw.writeData(resultBuffer.c_str(), resultBuffer.size(), e.queryKey, 0);
++        }
++    };
++    // While the GPU aligns chunk k, chunk k + 1 is parsed, prepared and launched (its kernel follows k's
++    // without a gap), then the records of chunk k are finalised and written while k + 1 runs (as in
++    // lolgpu_run; megakernel pipeline only; LOLGPU_OVERLAP=0: one chunk at a time).
++    const bool overlap = gp.pipeline == LolGpuParams::Pipeline::Mega &&
++                         !(getenv("LOLGPU_OVERLAP") && atoi(getenv("LOLGPU_OVERLAP")) == 0);
++    double tWait = 0.0, tHost = 0.0;
++    auto now = [] { return std::chrono::steady_clock::now(); };
++    auto secs = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
++        return std::chrono::duration<double>(b - a).count();
++    };
++    Chunk cur, nxt;
++    if (overlap == false) {
++        while (nextChunk(cur)) {
++            const auto t0 = now();
++            std::vector<LolGpuRaw> raw;
++            if (cur.pairs.empty() == false) {
++                if (perChunk) {
++                    auto pd = gpu.prepare(cur.pairs, cur.cq, cur.ct);
++                    gpu.launch(pd);
++                    gpu.finish(pd);
++                    raw = gpu.results(*pd, cur.pairs.size());
++                } else {
++                    raw = gpu.align(cur.pairs);
++                }
++            }
++            const auto t1 = now();
++            writeChunk(cur, raw);
++            tWait += secs(t0, t1);
++            tHost += secs(t1, now());
++        }
++    } else {
++        const auto t0 = now();
++        bool have = nextChunk(cur);
++        std::shared_ptr<LolAlignGpu::Pending> pcur;
++        auto prep = [&](const Chunk &ch) {
++            return perChunk ? gpu.prepare(ch.pairs, ch.cq, ch.ct) : gpu.prepare(ch.pairs);
++        };
++        if (have && cur.pairs.empty() == false) {
++            pcur = prep(cur);
++            gpu.launch(pcur);
++        }
++        tHost += secs(t0, now());
++        while (have) {
++            const auto t1 = now();
++            const bool haveNext = nextChunk(nxt);
++            std::shared_ptr<LolAlignGpu::Pending> pnext;
++            if (haveNext && nxt.pairs.empty() == false) {
++                pnext = prep(nxt);
++                gpu.launch(pnext);
++            }
++            const auto t2 = now();
++            std::vector<LolGpuRaw> raw;
++            if (pcur) {
++                gpu.finish(pcur);
++                raw = gpu.results(*pcur, cur.pairs.size());
++            }
++            const auto t3 = now();
++            writeChunk(cur, raw);
++            tHost += secs(t1, t2) + secs(t3, now());
++            tWait += secs(t2, t3);
++            pcur = pnext;
++            std::swap(cur, nxt);
++            have = haveNext;
++        }
++    }
++    Debug(Debug::INFO) << "LoLalign on the GPU: encoding " << tEncode << " s, waiting for the GPU " << tWait
++                       << " s, other host work " << tHost << " s\n";
++}
++#endif
++
+ int runStructureAligner(int argc, const char **argv, const Command& command, bool runLoLAlign) {
+     LocalParameters &par = LocalParameters::getLocalInstance();
+     par.parseParameters(argc, argv, command, true, 0, MMseqsParameter::COMMAND_ALIGN);
+@@ -120,6 +496,19 @@
+ 
+     Debug::Progress progress(resultReader.getSize());
+ 
++    const bool lolalignGpu = runLoLAlign && par.lolalignGpu > 0;
++#ifdef HAVE_LOLALIGN_GPU
++    if (lolalignGpu) {
++        runLoLAlignGpu(par, resultReader, qdbr, *tdbr, qcadbr, *tcadbr, *qdbr3Di, *tdbr3Di, *subMatAA, *subMat3Di,
++                       dbw, sameDB, progress);
++    }
++#else
++    if (lolalignGpu) {
++        Debug(Debug::ERROR) << "--lolalign-gpu needs a Foldseek build with GPU LoLalign (-DLOLALIGN_GPU_DIR)\n";
++        EXIT(EXIT_FAILURE);
++    }
++#endif
++
+     std::vector<Coordinate16 *> tcoords;
+ 
+     std::vector<LoLAlign *> lolaligner;
+@@ -133,7 +522,9 @@
+     int max_targetLen = static_cast<int>(tdbr->sequenceReader->getMaxSeqLen() + 1);
+     max_targetLen = ((max_targetLen + par.blocklen -1) / par.blocklen) * par.blocklen;
+         
+-    if (runLoLAlign){
++    if (lolalignGpu) {
++        // done above
++    } else if (runLoLAlign){
+         lolaligner.resize(par.threads);
+         fwbwAligner.resize(par.threads);
+         tSeqAAs.resize(par.threads);
+@@ -143,8 +534,8 @@
+     }
+     
+ 
+-#pragma omp parallel
+-    {
++#pragma omp parallel if(lolalignGpu == false)
++    if (lolalignGpu == false) {
+         unsigned int thread_idx = 0;
+ #ifdef OPENMP
+         thread_idx = static_cast<unsigned int>(omp_get_thread_num());
+@@ -152,7 +543,9 @@
+         if (runLoLAlign) {
+             lolaligner[thread_idx] = new LoLAlign(std::max(qdbr.sequenceReader->getMaxSeqLen() + 1,
+                                                        tdbr->sequenceReader->getMaxSeqLen() + 1), false, par.candidateSeeds, par.refineSeeds);
+-            fwbwAligner[thread_idx] = new FwBwAligner(-par.fwbwGapopen, -par.fwbwGapextend, par.temperature, 0, qdbr.sequenceReader->getMaxSeqLen() + 1, tdbr->sequenceReader->getMaxSeqLen() + 1, par.blocklen, 0);                
++            fwbwAligner[thread_idx] = new FwBwAligner(-par.fwbwGapopen, -par.fwbwGapextend, par.temperature, 0, qdbr.sequenceReader->getMaxSeqLen() + 1, tdbr->sequenceReader->getMaxSeqLen() + 1, par.blocklen, 0);
++            fwbwAligner[thread_idx]->scaled = par.lolalignFwbwScaled != 0;
++            lolaligner[thread_idx]->fastLol = par.lolalignFastLol != 0;                
+             tSeqAAs[thread_idx] = new Sequence(par.maxSeqLen, Parameters::DBTYPE_AMINO_ACIDS, subMatAA, 0, false, par.compBiasCorrection);
+             tSeq3Dis[thread_idx] = new Sequence(par.maxSeqLen, Parameters::DBTYPE_AMINO_ACIDS, subMat3Di, 0, false, par.compBiasCorrection);
+            
+@@ -178,7 +571,7 @@
+         qSeq3Di = new Sequence(par.maxSeqLen, qdbr3Di->getDbtype(), (const BaseMatrix *) subMat3Di, 0, false, par.compBiasCorrection);
+     }
+ 
+-    for (size_t id = 0; id < resultReader.getSize(); id++) {
++    for (size_t id = 0; id < (lolalignGpu ? 0 : resultReader.getSize()); id++) {
+         progress.updateProgress();
+         swResults.clear();
+         finalHits.clear();
+@@ -381,7 +774,7 @@
+     dbw.close();
+     resultReader.close();
+ 
+-    for (int i = 0; i < par.threads; i++) {
++    for (int i = 0; i < (lolalignGpu ? 0 : par.threads); i++) {
+         if (runLoLAlign) {
+             delete lolaligner[i];
+             delete fwbwAligner[i];

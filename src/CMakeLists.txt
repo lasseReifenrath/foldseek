@@ -29,6 +29,11 @@ if(ENABLE_CUDA)
         target_compile_definitions(foldseek-framework PUBLIC -DHAVE_CUDA=1)
 endif()
 
+if(LOLALIGN_GPU_DIR)
+        target_link_libraries(foldseek-framework lolcuda)
+        target_compile_definitions(foldseek-framework PUBLIC -DHAVE_LOLALIGN_GPU=1)
+endif()
+
 
 add_dependencies(foldseek-framework local-generated)
 
