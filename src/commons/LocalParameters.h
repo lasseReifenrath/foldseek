@@ -202,6 +202,7 @@ public:
     PARAMETER(PARAM_INTERFACE_LDDT_THRESHOLD)
     PARAMETER(PARAM_MIN_ALIGNED_CHAINS)
     PARAMETER(PARAM_MULTIDOMAIN)
+    PARAMETER(PARAM_LOLALIGN_FILTER)
     PARAMETER(PARAM_VIEW_RESULTS)
     PARAMETER(PARAM_STRUCTTY_MODE)
     PARAMETER(PARAM_STRUCTTY_SS)
@@ -245,6 +246,7 @@ public:
     int prostt5SplitLength;
     int minAlignedChains;
     int multiDomain;
+    int lolalignFilter;
     bool viewResults;
     int structtyMode;
     bool structtyShowStructure;

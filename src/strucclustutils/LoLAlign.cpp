@@ -63,6 +63,10 @@ static int lastColOf(const float *row, int begin, int end, float value) {
     return j;
 }
 
+#ifndef simdf32_sqrt
+#define simdf32_sqrt(x) _mm_sqrt_ps(x)
+#endif
+
 LoLAlign::LoLAlign(unsigned int maxSeqLen, bool computeExactScore, int candidateSeeds, int refineSeeds)
         : xtm(maxSeqLen), ytm(maxSeqLen), xt(maxSeqLen),
           r1(maxSeqLen), r2(maxSeqLen), computeExactScore(computeExactScore)
@@ -83,6 +87,10 @@ LoLAlign::LoLAlign(unsigned int maxSeqLen, bool computeExactScore, int candidate
     logSeparation.resize(maxSeqLen);
     for (unsigned int k = 0; k < maxSeqLen; k++) {
         logSeparation[k] = std::log(1.0f + (float)k);
+    }
+    selfScoreAt.resize(maxSeqLen);
+    for (unsigned int k = 0; k < maxSeqLen; k++) {
+        selfScoreAt[k] = mutualLolScore(0.0f, logSeparation[k]);
     }
     distancekl = malloc_matrix<float>(maxSeqLen, maxSeqLen);
     lolScoreMatrix = malloc_matrix<float>(maxSeqLen, maxSeqLen);
@@ -845,9 +853,220 @@ Matcher::result_t LoLAlign::align(unsigned int dbKey, float* targetX, float* tar
         result.score = static_cast<int>(prob * 10000.0f + 0.5f);
     }
 
+    // after all scores: they are those of the full alignment
+    if (filterAln) {
+        filterAlignment(result, targetSeq, targetLen);
+    }
+
     return result;
 
 }
+
+// LoL score of two aligned residue pairs, in both directions
+float LoLAlign::mutualLolScore(float dist, float logSep) const {
+    float score = 2.0f * b2;
+    for (int m = 0; m < 3; ++m) {
+        const float base = dist * w1[1][m] + b1[m];
+        const float seq = logSep * w1[0][m];
+        score += (std::max(0.0f, base + seq) + std::max(0.0f, base - seq)) * w2[m];
+    }
+    return score;
+}
+
+// pairScore: LoL score of each aligned pair of qAln/tAln with those at least minSeparation residues away in the query
+// and closer than 20 A in the query, pairSelfScore: the same if no distance changed. The LoL score has no lower bound,
+// so a few badly placed pairs could outweigh all others: each counts at most -maxPenalty times its self score.
+void LoLAlign::calcPairSupport(int n, int minSeparation, float maxPenalty) {
+    filterCoords.resize((size_t)n * 6);
+    float *c[6];
+    for (int d = 0; d < 6; ++d) {
+        c[d] = filterCoords.data() + (size_t)d * n;
+    }
+    for (int i = 0; i < n; ++i) {
+        c[0][i] = queryX[qAln[i]];
+        c[1][i] = queryY[qAln[i]];
+        c[2][i] = queryZ[qAln[i]];
+        c[3][i] = targetCaX[tAln[i]];
+        c[4][i] = targetCaY[tAln[i]];
+        c[5][i] = targetCaZ[tAln[i]];
+    }
+    pairScore.assign(n, 0.0f);
+    pairSelfScore.assign(n, 0.0f);
+    // logSeparation and selfScoreAt of the pairs before pair i
+    filterLogSep.resize((size_t)n * 2);
+    float *logSep = filterLogSep.data();
+    float *self = logSep + n;
+
+    const simd_float zero = simdf32_setzero();
+    const simd_float signBit = simdf32_set(-0.0f);
+    const simd_float cutoffSq = simdf32_set(400.0f);
+    int end = 0;
+    for (int i = 1; i < n; ++i) {
+        while (end < i && qAln[i] - qAln[end] >= minSeparation) {
+            end++;
+        }
+        for (int j = 0; j < end; ++j) {
+            logSep[j] = logSeparation[qAln[i] - qAln[j]];
+            self[j] = selfScoreAt[qAln[i] - qAln[j]];
+        }
+        simd_float pos[6];
+        for (int d = 0; d < 6; ++d) {
+            pos[d] = simdf32_set(c[d][i]);
+        }
+        simd_float sum = zero, selfSum = zero;
+        int j = 0;
+        for (; j <= end - VECSIZE_FLOAT; j += VECSIZE_FLOAT) {
+            simd_float distSq[2];
+            for (int s = 0; s < 2; ++s) {
+                const simd_float dx = simdf32_sub(pos[3 * s], simdf32_loadu(c[3 * s] + j));
+                const simd_float dy = simdf32_sub(pos[3 * s + 1], simdf32_loadu(c[3 * s + 1] + j));
+                const simd_float dz = simdf32_sub(pos[3 * s + 2], simdf32_loadu(c[3 * s + 2] + j));
+                distSq[s] = simdf32_add(simdf32_add(simdf32_mul(dx, dx), simdf32_mul(dy, dy)), simdf32_mul(dz, dz));
+            }
+            const simd_float close = simdf32_lt(distSq[0], cutoffSq);
+            if (simdf32_movemask_ps(close) == 0) {
+                continue;
+            }
+            const simd_float dist = simdf32_andnot(signBit, simdf32_sub(simdf32_sqrt(distSq[0]), simdf32_sqrt(distSq[1])));
+            const simd_float sepVec = simdf32_loadu(logSep + j);
+            simd_float score = simdf32_set(2.0f * b2);
+            for (int m = 0; m < 3; ++m) {
+                const simd_float base = simdf32_add(simdf32_mul(dist, simdf32_set(w1[1][m])), simdf32_set(b1[m]));
+                const simd_float seq = simdf32_mul(sepVec, simdf32_set(w1[0][m]));
+                const simd_float h = simdf32_add(simdf32_max(zero, simdf32_add(base, seq)), simdf32_max(zero, simdf32_sub(base, seq)));
+                score = simdf32_add(score, simdf32_mul(h, simdf32_set(w2[m])));
+            }
+            const simd_float selfAll = simdf32_loadu(self + j);
+            score = simdf32_and(close, simdf32_max(score, simdf32_mul(selfAll, simdf32_set(-maxPenalty))));
+            const simd_float selfScore = simdf32_and(close, selfAll);
+            sum = simdf32_add(sum, score);
+            selfSum = simdf32_add(selfSum, selfScore);
+            simdf32_storeu(&pairScore[j], simdf32_add(simdf32_loadu(&pairScore[j]), score));
+            simdf32_storeu(&pairSelfScore[j], simdf32_add(simdf32_loadu(&pairSelfScore[j]), selfScore));
+        }
+        pairScore[i] += simdf32_hadd(sum);
+        pairSelfScore[i] += simdf32_hadd(selfSum);
+        for (; j < end; ++j) {
+            float distSq[2];
+            for (int s = 0; s < 2; ++s) {
+                const float dx = c[3 * s][i] - c[3 * s][j];
+                const float dy = c[3 * s + 1][i] - c[3 * s + 1][j];
+                const float dz = c[3 * s + 2][i] - c[3 * s + 2][j];
+                distSq[s] = dx * dx + dy * dy + dz * dz;
+            }
+            if (distSq[0] < 400.0f) {
+                const float score = std::max(-maxPenalty * self[j], mutualLolScore(std::abs(std::sqrt(distSq[0]) - std::sqrt(distSq[1])), logSep[j]));
+                pairScore[i] += score;
+                pairScore[j] += score;
+                pairSelfScore[i] += self[j];
+                pairSelfScore[j] += self[j];
+            }
+        }
+    }
+}
+
+// Reduces qAln/tAln to the chain with the largest sum of pairScore / pairSelfScore - minSupport over its pairs minus
+// gapWeight * log(1 + g) for each step that skips g residues (the larger number of query and target) and holeCost if it
+// also skips aligned pairs. Returns its length, qAln/tAln stay as they are if it has fewer than 4 pairs.
+int LoLAlign::selectChain(int n, float minSupport, float gapWeight, float holeCost) {
+    chainScore.resize(n);
+    chainMax.resize(n);
+    chainPrev.resize(n);
+    int last = 0;
+    for (int i = 0; i < n; ++i) {
+        float support = 0.0f;
+        if (pairSelfScore[i] > 1e-6f) {
+            support = std::max(-1.0f, std::min(1.0f, pairScore[i] / pairSelfScore[i]));
+        }
+        float best = 0.0f;
+        int prev = -1;
+        // the penalty grows with the distance: no earlier pair can be better once the best of them is not
+        for (int j = i - 1; j >= 0; --j) {
+            const int skipped = std::max(qAln[i] - qAln[j], tAln[i] - tAln[j]) - 1;
+            const float penalty = gapWeight * logSeparation[skipped] + ((j < i - 1) ? holeCost : 0.0f);
+            // the step from the previous pair has no holeCost, so it says nothing about the others
+            if (j < i - 1 && chainMax[j] - penalty <= best) {
+                break;
+            }
+            if (chainScore[j] - penalty > best) {
+                best = chainScore[j] - penalty;
+                prev = j;
+            }
+        }
+        chainScore[i] = support - minSupport + best;
+        chainPrev[i] = prev;
+        chainMax[i] = (i == 0) ? chainScore[i] : std::max(chainMax[i - 1], chainScore[i]);
+        if (chainScore[i] > chainScore[last]) {
+            last = i;
+        }
+    }
+    int length = 0;
+    for (int i = last; i >= 0; i = chainPrev[i]) {
+        length++;
+    }
+    if (length < 4) {
+        return length;
+    }
+    chainPairs.resize(length);
+    int k = length;
+    for (int i = last; i >= 0; i = chainPrev[i]) {
+        chainPairs[--k] = i;
+    }
+    for (k = 0; k < length; ++k) {
+        qAln[k] = qAln[chainPairs[k]];
+        tAln[k] = tAln[chainPairs[k]];
+    }
+    qAln.resize(length);
+    tAln.resize(length);
+    return length;
+}
+
+// Removes the parts of the final alignment (qAln/tAln) that fit badly to the rest, judged by the LoL score, or are too
+// small for their distance to it, until nothing changes. Positions, coverage, sequence identity and backtrace of the
+// result are updated.
+__attribute__((noinline))
+void LoLAlign::filterAlignment(Matcher::result_t &result, const char *targetSeq, int targetLen) {
+    const int minSeparation = 6;
+    const float maxPenalty = 0.5f;
+    const float minSupport = 0.2f;
+    const float gapWeight = 0.5f;
+    const float holeCost = 4.0f;
+    const int maxRounds = 8;
+    const int fullLength = (int)qAln.size();
+    int n = fullLength;
+    for (int round = 0; round < maxRounds && n >= 4; ++round) {
+        calcPairSupport(n, minSeparation, maxPenalty);
+        const int length = selectChain(n, minSupport, gapWeight, holeCost);
+        if (length < 4 || length == n) {
+            break;
+        }
+        n = length;
+    }
+    if (n == fullLength) {
+        return;
+    }
+
+    backtrace.clear();
+    int identical = 0;
+    for (int i = 0; i < n; ++i) {
+        if (i > 0) {
+            backtrace.append(tAln[i] - tAln[i - 1] - 1, 'D');
+            backtrace.append(qAln[i] - qAln[i - 1] - 1, 'I');
+        }
+        backtrace.append(1, 'M');
+        identical += (querySeq[qAln[i]] == targetSeq[tAln[i]]);
+    }
+    result.seqId = identical / (float)n;
+    result.qcov = n / (float)queryLen;
+    result.dbcov = n / (float)targetLen;
+    result.qStartPos = qAln[0];
+    result.dbStartPos = tAln[0];
+    result.qEndPos = qAln[n - 1];
+    result.dbEndPos = tAln[n - 1];
+    result.backtrace = Matcher::compressAlignment(backtrace);
+    result.alnLength = (int)result.backtrace.size();
+}
+
 void LoLAlign::alignStartAnchors(int* anchorQuery, int* anchorTarget, int maxQuery, int maxTarget,
                                  int* anchorLength, float** fwbwP, float** lolScoreMatrix, int targetLen) {
 

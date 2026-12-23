@@ -68,6 +68,7 @@ public:
     const float* targetDistRow(int r);
     void lolScore(const float* dist, const float* dSeq, float* score, int length);
     void setStartAnchorLength(int length) { startAnchorLength = length; }
+    void setFilter(bool filter) { filterAln = filter; }
     
 
     void lolScore(const float* dt, float dq, float dSeq, float* score, int length, int start);
@@ -147,6 +148,17 @@ private:
     int* finalAnchorTarget;
     // aligned query/target positions, reused across alignments like backtrace
     std::vector<int> qAln, tAln;
+    // filterAlignment: coordinates of the aligned residues, LoL score of each aligned pair with the others and the
+    // same for unchanged distances, best chain ending at each pair, the pair before it and the running maximum
+    bool filterAln = false;
+    std::vector<float> filterCoords, pairScore, pairSelfScore, chainScore, chainMax, filterLogSep;
+    std::vector<int> chainPrev, chainPairs;
+    // selfScoreAt[k]: LoL score of two residues k apart in the query at unchanged distance, in both directions
+    std::vector<float> selfScoreAt;
+    float mutualLolScore(float dist, float logSep) const;
+    void calcPairSupport(int n, int minSeparation, float maxPenalty);
+    int selectChain(int n, float minSupport, float gapWeight, float holeCost);
+    void filterAlignment(Matcher::result_t &result, const char *targetSeq, int targetLen);
     float qqScore;
     int maxAnchorLen;
 
